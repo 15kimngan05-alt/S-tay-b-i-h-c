@@ -48,6 +48,25 @@ function safeParseJson<T>(raw: unknown, fallback: T): T {
   return raw as T;
 }
 
+function normalizeIsoDate(raw: unknown): string {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+  if (/^\d{4}-\d{2}-\d{2}/.test(s) && !s.includes('T')) {
+    return s.slice(0, 10);
+  }
+  // If Google Sheets serialized a date cell as ISO UTC timestamp (e.g. ...T17:00:00.000Z),
+  // convert to local calendar YYYY-MM-DD so UTC+7 dates do not shift backward by 1 day.
+  const dt = new Date(s);
+  if (!Number.isNaN(dt.getTime())) {
+    const y = dt.getFullYear();
+    const m = String(dt.getMonth() + 1).padStart(2, '0');
+    const d = String(dt.getDate()).padStart(2, '0');
+    return `${y}-${m}-${d}`;
+  }
+  return s.slice(0, 10);
+}
+
 function normalizeBranches(raw: unknown): MindmapBranch[] {
   const parsed = safeParseJson<unknown>(raw, []);
   if (!Array.isArray(parsed)) return [];
@@ -100,7 +119,7 @@ function normalizeTasks(raw: unknown): StudyTask[] {
     .map((item) => {
       if (!item || typeof item !== 'object') return null;
       const obj = item as Record<string, unknown>;
-      const date = String(obj.date || '').slice(0, 10);
+      const date = normalizeIsoDate(obj.date);
       const subject = String(obj.subject || '').trim();
       if (!date || !subject) return null;
       const taskId = String(obj.taskId || `task_${date}_${subject}`);
@@ -126,13 +145,14 @@ function normalizeSubmissions(raw: unknown): Submission[] {
       if (!item || typeof item !== 'object') return null;
       const obj = item as Record<string, unknown>;
       const submissionId = String(obj.submissionId || obj.id || '').trim();
-      const date = String(obj.date || '').slice(0, 10);
+      const date = normalizeIsoDate(obj.date);
       const subject = String(obj.subject || '').trim();
       const studentId = String(obj.studentId || '').trim();
       if (!submissionId || !date || !subject || !studentId) return null;
       const rawType = String(obj.type || 'mindmap').toLowerCase();
       const type: SubmissionType =
         rawType === 'image' || rawType === 'audio' || rawType === 'video' ? rawType : 'mindmap';
+      const parsedFileSize = Number(obj.fileSize);
       return {
         submissionId,
         taskId: obj.taskId ? String(obj.taskId) : undefined,
@@ -146,6 +166,8 @@ function normalizeSubmissions(raw: unknown): Submission[] {
         mediaUrl: obj.mediaUrl ? String(obj.mediaUrl) : obj.fileUrl ? String(obj.fileUrl) : undefined,
         fileName: obj.fileName ? String(obj.fileName) : undefined,
         mimeType: obj.mimeType ? String(obj.mimeType) : undefined,
+        fileSize: Number.isFinite(parsedFileSize) && parsedFileSize > 0 ? parsedFileSize : undefined,
+        fileHash: obj.fileHash ? String(obj.fileHash) : undefined,
         videoLink: obj.videoLink ? String(obj.videoLink) : undefined,
         durationSec: obj.durationSec ? Number(obj.durationSec) : undefined,
         submittedAt: String(obj.submittedAt || obj.createdAt || new Date().toISOString()),
@@ -259,7 +281,8 @@ export function setSavedStudentId(studentId: string): void {
 }
 
 /**
- * Deduplicate submissions strictly by `submissionId` (keeping the newest/synced record).
+ * Deduplicate submissions strictly by `submissionId` while preserving
+ * mediaUrl, localPreviewKey, fileSize, and fileHash across local & remote copies.
  */
 export function deduplicateSubmissions(list: Submission[]): Submission[] {
   const byId = new Map<string, Submission>();
@@ -270,19 +293,26 @@ export function deduplicateSubmissions(list: Submission[]): Submission[] {
       byId.set(item.submissionId, item);
       continue;
     }
-    // Prefer synced server version with mediaUrl, or newer submittedAt
-    if (existing.syncStatus !== 'synced' && item.syncStatus === 'synced') {
-      byId.set(item.submissionId, {
-        ...item,
-        localPreviewKey: item.localPreviewKey || existing.localPreviewKey,
-      });
-    } else if (new Date(item.submittedAt).getTime() >= new Date(existing.submittedAt).getTime()) {
-      byId.set(item.submissionId, {
-        ...item,
-        mediaUrl: item.mediaUrl || existing.mediaUrl,
-        localPreviewKey: item.localPreviewKey || existing.localPreviewKey,
-      });
-    }
+
+    const preferItem =
+      (existing.syncStatus !== 'synced' && item.syncStatus === 'synced') ||
+      new Date(item.submittedAt).getTime() >= new Date(existing.submittedAt).getTime();
+
+    const primary = preferItem ? item : existing;
+    const secondary = preferItem ? existing : item;
+
+    byId.set(item.submissionId, {
+      ...primary,
+      mediaUrl: primary.mediaUrl || secondary.mediaUrl,
+      localPreviewKey: primary.localPreviewKey || secondary.localPreviewKey,
+      fileName: primary.fileName || secondary.fileName,
+      mimeType: primary.mimeType || secondary.mimeType,
+      fileSize: primary.fileSize || secondary.fileSize,
+      fileHash: primary.fileHash || secondary.fileHash,
+      videoLink: primary.videoLink || secondary.videoLink,
+      syncStatus:
+        existing.syncStatus === 'synced' || item.syncStatus === 'synced' ? 'synced' : primary.syncStatus,
+    });
   }
   return Array.from(byId.values()).sort(
     (a, b) => new Date(b.submittedAt).getTime() - new Date(a.submittedAt).getTime(),
@@ -477,15 +507,20 @@ export async function submitWorkWithSync(
   const optimisticSub: Submission = {
     ...submission,
     localPreviewKey: localMediaKey,
+    fileSize: media?.fileSize ?? submission.fileSize,
+    fileHash: media?.fileHash ?? submission.fileHash,
     syncStatus: 'pending',
   };
 
-  // Replace any older submission of the same student for the same date+subject?
-  // Wait: keep unique submissionId, or if resubmitting for same student+date+subject, replace local slot cleanly
+  // Replace previous submission of the same student for the same date+subject so 1 student has 1 latest slot per subject/day
   const existingWithoutSameSlot = currentState.submissions.filter(
     (s) =>
       s.submissionId !== submission.submissionId &&
-      !(s.date === submission.date && s.subject === submission.subject && s.studentId === submission.studentId),
+      !(
+        s.date === submission.date &&
+        s.subject.toLowerCase() === submission.subject.toLowerCase() &&
+        s.studentId === submission.studentId
+      ),
   );
 
   const postPayload: Record<string, unknown> = {
@@ -499,6 +534,8 @@ export async function submitWorkWithSync(
     type: submission.type,
     mindmapBranches: submission.mindmapBranches,
     keywords: submission.keywords,
+    fileSize: media?.fileSize ?? submission.fileSize ?? 0,
+    fileHash: media?.fileHash ?? submission.fileHash ?? '',
     videoLink: submission.videoLink || '',
     durationSec: submission.durationSec || 0,
     submittedAt: submission.submittedAt,
@@ -585,8 +622,9 @@ export async function fetchByDateFromGas(
 }
 
 /**
- * Flushes all pending offline queue items (deduplicated by submissionId/taskId)
- * and pulls the latest snapshot via GET action=getAll.
+ * Nút "Đồng bộ / Làm mới" CHỈ được phép đẩy hàng đợi chờ (nếu có) và
+ * tải dữ liệu mới nhất từ Google Sheets về HỢP NHẤT (merge) với dữ liệu hiện có.
+ * Tuyệt đối KHÔNG BAO GIỜ xóa hay ghi đè thành danh sách rỗng nếu API trả về trống/lỗi.
  */
 export async function syncWithGoogleAppsScript(
   currentState: AppDataState,
@@ -597,7 +635,7 @@ export async function syncWithGoogleAppsScript(
       result: {
         ok: false,
         offlineOrBlocked: true,
-        message: 'Thiết bị đang ngoại tuyến. Dữ liệu vẫn được lưu an toàn trên máy.',
+        message: 'Thiết bị đang ngoại tuyến. Toàn bộ bài đã nộp vẫn được giữ an toàn trên máy.',
         syncedCount: 0,
         pendingCount: currentState.pendingQueue.length,
       },
@@ -616,7 +654,6 @@ export async function syncWithGoogleAppsScript(
   for (const item of workingQueue) {
     if (item.action === 'submitWork') {
       if (seenSubmissionIds.has(item.dedupeKey)) {
-        // Deduplicate queued submission by submissionId
         continue;
       }
       seenSubmissionIds.add(item.dedupeKey);
@@ -630,6 +667,8 @@ export async function syncWithGoogleAppsScript(
           payloadToSend.fileBase64 = media.fileBase64;
           payloadToSend.mimeType = media.mimeType;
           payloadToSend.fileName = media.fileName;
+          payloadToSend.fileSize = media.fileSize;
+          payloadToSend.fileHash = media.fileHash;
         }
       }
 
@@ -668,7 +707,7 @@ export async function syncWithGoogleAppsScript(
 
   workingQueue = remainingQueue;
 
-  // 2. Pull latest data via GET action=getAll
+  // 2. Pull latest data via GET action=getAll and MERGE safely (never wipe existing local submissions!)
   try {
     const resp = await fetchGasJson(`${GAS_WEB_APP_URL}?action=getAll`);
     const payload = (resp.data && typeof resp.data === 'object' ? resp.data : resp) as Record<string, unknown>;
@@ -677,7 +716,6 @@ export async function syncWithGoogleAppsScript(
     const remoteTasks = normalizeTasks(payload.tasks);
     const remoteSubs = normalizeSubmissions(payload.submissions);
 
-    // Keep any pending local deletes out of remoteTasks
     const pendingDeletedTaskIds = new Set(
       workingQueue.filter((q) => q.action === 'deleteTask').map((q) => q.dedupeKey),
     );
@@ -685,14 +723,16 @@ export async function syncWithGoogleAppsScript(
       workingQueue.some((q) => q.action === 'saveTask' && q.dedupeKey === t.taskId),
     );
 
+    // Preserve local tasks + merge remote tasks (only excluding tasks explicitly queued for deletion)
     const mergedTasks = deduplicateTasks([
+      ...currentState.tasks.filter((t) => !pendingDeletedTaskIds.has(t.taskId)),
       ...remoteTasks.filter((t) => !pendingDeletedTaskIds.has(t.taskId)),
       ...pendingSavedTasks,
     ]);
 
-    // Merge submissions deduplicating strictly by submissionId
-    const pendingSubs = workingSubmissions.filter((s) => s.syncStatus !== 'synced');
-    const mergedSubmissions = deduplicateSubmissions([...remoteSubs, ...pendingSubs]);
+    // CRITICAL FIX: Merge remoteSubs WITH ALL workingSubmissions (both pending & synced)
+    // so an empty/partial remote response NEVER wipes locally stored submissions!
+    const mergedSubmissions = deduplicateSubmissions([...workingSubmissions, ...remoteSubs]);
 
     const nextState: AppDataState = {
       className: String(payload.className || currentState.className),
@@ -700,12 +740,15 @@ export async function syncWithGoogleAppsScript(
         remoteStudents.length === FIXED_CLASS_SIZE
           ? remoteStudents
           : currentState.students,
-      tasks: mergedTasks.length > 0 ? mergedTasks : currentState.tasks,
+      tasks: mergedTasks,
       submissions: mergedSubmissions,
       pendingQueue: workingQueue,
       lastSyncedAt: new Date().toISOString(),
     };
     saveLocalState(nextState);
+
+    const serverReturnedEmptyWhileLocalHasData =
+      remoteSubs.length === 0 && workingSubmissions.length > 0;
 
     return {
       nextState,
@@ -713,16 +756,21 @@ export async function syncWithGoogleAppsScript(
         ok: workingQueue.length === 0,
         message:
           workingQueue.length === 0
-            ? syncedCount > 0
-              ? `Đã đồng bộ ${syncedCount} mục chờ và cập nhật dữ liệu mới nhất.`
-              : 'Đã đồng bộ dữ liệu mới nhất từ Google Sheets.'
-            : `Đã tải dữ liệu mới nhưng còn ${workingQueue.length} mục chờ đồng bộ.`,
+            ? serverReturnedEmptyWhileLocalHasData
+              ? `Đã làm mới kết nối. Google Sheets chưa trả về bài nộp nào, nên vẫn giữ nguyên ${mergedSubmissions.length} bài hiện có trên máy.`
+              : syncedCount > 0
+                ? `Đã đồng bộ ${syncedCount} mục chờ và hợp nhất ${mergedSubmissions.length} bài nộp mới nhất.`
+                : `Đã đồng bộ và hợp nhất dữ liệu mới nhất (${mergedSubmissions.length} bài nộp).`
+            : `Đã hợp nhất dữ liệu, còn ${workingQueue.length} mục chờ đồng bộ lại.`,
         syncedCount,
         pendingCount: workingQueue.length,
       },
     };
   } catch (err) {
-    const msg = err instanceof Error ? err.message : lastErrorMsg || 'Không thể kết nối Google Apps Script';
+    const msg =
+      err instanceof Error
+        ? err.message
+        : lastErrorMsg || 'Không thể kết nối Google Apps Script';
     const nextState: AppDataState = {
       ...currentState,
       submissions: deduplicateSubmissions(workingSubmissions),
@@ -734,10 +782,49 @@ export async function syncWithGoogleAppsScript(
       result: {
         ok: false,
         offlineOrBlocked: true,
-        message: msg,
+        message: `${msg} — Toàn bộ ${nextState.submissions.length} bài đã nộp trên máy vẫn được giữ nguyên.`,
         syncedCount,
         pendingCount: workingQueue.length,
       },
     };
   }
+}
+
+/**
+ * Chỉ dùng trong Cài đặt dữ liệu Giáo viên (có xác nhận 2 bước),
+ * tách biệt hoàn toàn với nút Đồng bộ / Làm mới.
+ */
+export async function clearSubmissionsBeforeDate(
+  currentState: AppDataState,
+  cutoffDate: string,
+  includeTasks: boolean,
+): Promise<{ nextState: AppDataState; removedSubmissions: number; removedTasks: number }> {
+  const removedSubmissionsList = currentState.submissions.filter((s) => s.date < cutoffDate);
+  for (const s of removedSubmissionsList) {
+    if (s.localPreviewKey) {
+      await removeLocalMediaBlob(s.localPreviewKey);
+    }
+  }
+
+  const keptSubmissions = currentState.submissions.filter((s) => s.date >= cutoffDate);
+  const keptTasks = includeTasks
+    ? currentState.tasks.filter((t) => t.date >= cutoffDate)
+    : currentState.tasks;
+
+  const removedIds = new Set(removedSubmissionsList.map((s) => s.submissionId));
+  const keptQueue = currentState.pendingQueue.filter((q) => !removedIds.has(q.dedupeKey));
+
+  const nextState: AppDataState = {
+    ...currentState,
+    tasks: keptTasks,
+    submissions: keptSubmissions,
+    pendingQueue: keptQueue,
+  };
+  saveLocalState(nextState);
+
+  return {
+    nextState,
+    removedSubmissions: removedSubmissionsList.length,
+    removedTasks: currentState.tasks.length - keptTasks.length,
+  };
 }

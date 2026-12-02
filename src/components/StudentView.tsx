@@ -79,7 +79,10 @@ export const StudentView: React.FC<StudentViewProps> = ({
     if (!activeStudent) return map;
     for (const sub of submissions) {
       if (sub.date === selectedDate && sub.studentId === activeStudent.id) {
-        map.set(sub.subject.toLowerCase(), sub);
+        const key = sub.subject.toLowerCase();
+        if (!map.has(key)) {
+          map.set(key, sub);
+        }
       }
     }
     return map;
@@ -247,6 +250,8 @@ export const StudentView: React.FC<StudentViewProps> = ({
           keywords: keywords.trim(),
           fileName: mediaToSend?.fileName,
           mimeType: mediaToSend?.mimeType,
+          fileSize: mediaToSend?.fileSize,
+          fileHash: mediaToSend?.fileHash,
           videoLink: subType === 'video' && videoMode === 'link' ? videoLink.trim() : undefined,
           mediaUrl: subType === 'video' && videoMode === 'link' ? videoLink.trim() : undefined,
           durationSec: subType === 'audio' ? audioDuration : undefined,

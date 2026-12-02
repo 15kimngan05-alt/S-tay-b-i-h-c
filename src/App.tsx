@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { CloudOff, Lock, RefreshCw, Unlock, Wifi } from 'lucide-react';
 import { CopyTasksModal } from './components/CopyTasksModal';
+import { DataSettingsModal } from './components/DataSettingsModal';
 import { StudentView } from './components/StudentView';
 import { StudentsModal } from './components/StudentsModal';
 import { TaskModal } from './components/TaskModal';
@@ -8,6 +9,7 @@ import { TeacherPinModal } from './components/TeacherPinModal';
 import { TeacherView } from './components/TeacherView';
 import { getTodayIsoDate } from './data/defaultStudents';
 import {
+  clearSubmissionsBeforeDate,
   deduplicateSubmissions,
   deduplicateTasks,
   deleteTaskWithSync,
@@ -46,6 +48,7 @@ export default function App() {
   }>({ open: false, editingTask: null });
   const [copyModalOpen, setCopyModalOpen] = useState(false);
   const [studentsModalOpen, setStudentsModalOpen] = useState(false);
+  const [dataSettingsOpen, setDataSettingsOpen] = useState(false);
 
   const dataRef = useRef(data);
   dataRef.current = data;
@@ -93,7 +96,7 @@ export default function App() {
     };
   }, [handleSync]);
 
-  // Background refresh for selected date when switching dates
+  // Background refresh for selected date when switching dates (merge-only, never wipes local records)
   useEffect(() => {
     let active = true;
     if (!isOnline) return;
@@ -101,15 +104,10 @@ export default function App() {
       if (!active || !fetched) return;
       if (fetched.tasks.length === 0 && fetched.submissions.length === 0) return;
       setData((prev) => {
-        const pendingSubs = prev.submissions.filter((s) => s.syncStatus !== 'synced');
         const next: AppDataState = {
           ...prev,
           tasks: deduplicateTasks([...prev.tasks, ...fetched.tasks]),
-          submissions: deduplicateSubmissions([
-            ...prev.submissions.filter((s) => s.date !== selectedDate),
-            ...fetched.submissions,
-            ...pendingSubs,
-          ]),
+          submissions: deduplicateSubmissions([...prev.submissions, ...fetched.submissions]),
         };
         saveLocalState(next);
         return next;
@@ -184,6 +182,16 @@ export default function App() {
     setTaskModalState({ open: false, editingTask: null });
     setCopyModalOpen(false);
     setStudentsModalOpen(false);
+    setDataSettingsOpen(false);
+  };
+
+  const handleClearBeforeDate = async (cutoffDate: string, includeTasks: boolean) => {
+    const res = await clearSubmissionsBeforeDate(dataRef.current, cutoffDate, includeTasks);
+    setData(res.nextState);
+    return {
+      removedSubmissions: res.removedSubmissions,
+      removedTasks: res.removedTasks,
+    };
   };
 
   const pendingCount = data.pendingQueue.length;
@@ -343,6 +351,7 @@ export default function App() {
             onDeleteTask={handleDeleteTask}
             onOpenCopyTasks={() => setCopyModalOpen(true)}
             onOpenStudentsModal={() => setStudentsModalOpen(true)}
+            onOpenDataSettings={() => setDataSettingsOpen(true)}
             onLockTeacherMode={handleLockTeacherMode}
           />
         )}
@@ -385,6 +394,15 @@ export default function App() {
           students={data.students}
           onClose={() => setStudentsModalOpen(false)}
           onSave={handleSaveStudents}
+        />
+      )}
+
+      {isTeacherActive && dataSettingsOpen && (
+        <DataSettingsModal
+          tasks={data.tasks}
+          submissions={data.submissions}
+          onClose={() => setDataSettingsOpen(false)}
+          onClearBeforeDate={handleClearBeforeDate}
         />
       )}
     </div>

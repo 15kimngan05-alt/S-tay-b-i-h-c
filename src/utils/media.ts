@@ -3,6 +3,8 @@ export interface EncodedMedia {
   dataUrl: string; // Full data URL for immediate local preview
   mimeType: string;
   fileName: string;
+  fileSize: number; // Byte size of original file (or blob)
+  fileHash: string; // SHA-256 (or FNV-1a fallback) hex fingerprint of file content
 }
 
 export function blobToDataUrl(blob: Blob): Promise<string> {
@@ -22,12 +24,51 @@ export function stripDataUrlPrefix(dataUrl: string): { mimeType: string; base64:
   return { mimeType: 'application/octet-stream', base64: dataUrl };
 }
 
+function fnv1aHex(str: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x811c9dc5;
+  for (let i = 0; i < str.length; i++) {
+    const ch = str.charCodeAt(i);
+    h1 ^= ch;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= ch + (i & 0xff);
+    h2 = Math.imul(h2, 0x01000193);
+  }
+  return (
+    (h1 >>> 0).toString(16).padStart(8, '0') +
+    (h2 >>> 0).toString(16).padStart(8, '0') +
+    `_${str.length}`
+  );
+}
+
+export async function computeBlobHash(blob: Blob, fallbackText?: string): Promise<string> {
+  try {
+    if (typeof crypto !== 'undefined' && crypto.subtle && typeof blob.arrayBuffer === 'function') {
+      const buf = await blob.arrayBuffer();
+      const digest = await crypto.subtle.digest('SHA-256', buf);
+      const bytes = Array.from(new Uint8Array(digest));
+      return bytes.map((b) => b.toString(16).padStart(2, '0')).join('');
+    }
+  } catch {
+    // Fallback to deterministic FNV-1a hash if subtle crypto is unavailable
+  }
+  if (fallbackText) {
+    return fnv1aHex(fallbackText);
+  }
+  const dataUrl = await blobToDataUrl(blob);
+  return fnv1aHex(dataUrl);
+}
+
 /**
  * Compresses image files gently on canvas (max dimension 1600px, JPEG 0.82)
- * so phone camera photos upload reliably to Google Apps Script / Drive.
+ * so phone camera photos upload reliably to Google Apps Script / Drive,
+ * while preserving the original fileSize and SHA-256 fileHash for duplicate detection.
  */
 export async function prepareImageForUpload(file: File): Promise<EncodedMedia> {
+  const originalSize = file.size;
+  const originalHash = await computeBlobHash(file);
   const rawDataUrl = await blobToDataUrl(file);
+
   if (file.size <= 450 * 1024 && file.type.startsWith('image/')) {
     const { mimeType, base64 } = stripDataUrlPrefix(rawDataUrl);
     return {
@@ -35,6 +76,8 @@ export async function prepareImageForUpload(file: File): Promise<EncodedMedia> {
       dataUrl: rawDataUrl,
       mimeType,
       fileName: file.name || `mindmap_${Date.now()}.jpg`,
+      fileSize: originalSize,
+      fileHash: originalHash,
     };
   }
 
@@ -63,6 +106,8 @@ export async function prepareImageForUpload(file: File): Promise<EncodedMedia> {
           dataUrl: rawDataUrl,
           mimeType,
           fileName: file.name || `mindmap_${Date.now()}.jpg`,
+          fileSize: originalSize,
+          fileHash: originalHash,
         });
         return;
       }
@@ -77,6 +122,8 @@ export async function prepareImageForUpload(file: File): Promise<EncodedMedia> {
         dataUrl: compressedDataUrl,
         mimeType,
         fileName: `${baseName}.jpg`,
+        fileSize: originalSize,
+        fileHash: originalHash,
       });
     };
     img.onerror = () => {
@@ -86,6 +133,8 @@ export async function prepareImageForUpload(file: File): Promise<EncodedMedia> {
         dataUrl: rawDataUrl,
         mimeType,
         fileName: file.name || `mindmap_${Date.now()}.jpg`,
+        fileSize: originalSize,
+        fileHash: originalHash,
       });
     };
     img.src = rawDataUrl;
@@ -95,12 +144,15 @@ export async function prepareImageForUpload(file: File): Promise<EncodedMedia> {
 export async function prepareFileForUpload(file: File | Blob, fallbackName: string): Promise<EncodedMedia> {
   const dataUrl = await blobToDataUrl(file);
   const { mimeType, base64 } = stripDataUrlPrefix(dataUrl);
+  const fileHash = await computeBlobHash(file, base64);
   const fileName = file instanceof File && file.name ? file.name : fallbackName;
   return {
     fileBase64: base64,
     dataUrl,
     mimeType: file.type || mimeType,
     fileName,
+    fileSize: file.size,
+    fileHash,
   };
 }
 
@@ -109,6 +161,13 @@ export function formatDuration(seconds: number): string {
   const mins = Math.floor(safe / 60);
   const secs = safe % 60;
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
+export function formatBytes(bytes?: number): string {
+  if (!bytes || bytes <= 0) return '';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
 // Lightweight IndexedDB media store so large offline photos/audio/video previews

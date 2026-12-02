@@ -40,6 +40,8 @@ export interface Submission {
   localPreviewKey?: string; // IndexedDB key or data URL for local preview before sync
   fileName?: string;
   mimeType?: string;
+  fileSize?: number; // Exact file size in bytes for duplicate attachment detection
+  fileHash?: string; // SHA-256 / content fingerprint for duplicate attachment detection
   videoLink?: string;
   durationSec?: number;
   submittedAt: string;
@@ -47,13 +49,32 @@ export interface Submission {
   syncError?: string;
 }
 
+export type DuplicateReasonType = 'content' | 'file' | 'similar';
+
 export interface SimilarityMatch {
   otherSubmissionId: string;
   otherStudentId: string;
   otherStudentName: string;
   score: number; // 0..100
   level: 'high' | 'medium';
+  reasonType: DuplicateReasonType;
+  reasonLabel: string; // "Trùng lặp nội dung" | "Trùng lặp tệp đính kèm" | "Tương đồng ý"
   sharedKeywords: string[];
+  fileMatchDetail?: string;
+}
+
+export interface DuplicatePair {
+  pairId: string;
+  date: string;
+  subject: string;
+  subA: Submission;
+  subB: Submission;
+  score: number;
+  level: 'high' | 'medium';
+  reasonType: DuplicateReasonType;
+  reasonLabel: string;
+  sharedKeywords: string[];
+  fileMatchDetail?: string;
 }
 
 export type PendingActionType = 'saveStudents' | 'saveTask' | 'deleteTask' | 'submitWork';

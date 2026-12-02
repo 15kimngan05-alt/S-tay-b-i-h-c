@@ -6,7 +6,9 @@ import {
   CheckCircle2,
   ClipboardCopy,
   Clock,
+  Columns2,
   Copy,
+  Database,
   Edit3,
   FileAudio,
   GitBranch,
@@ -20,8 +22,13 @@ import {
   X,
 } from 'lucide-react';
 import { FIXED_CLASS_SIZE } from '../data/defaultStudents';
-import { SimilarityMatch, Student, StudyTask, Submission } from '../types';
-import { computeSimilarityMap, formatDateVi, formatTimeShort } from '../utils/vietnamese';
+import { DuplicatePair, SimilarityMatch, Student, StudyTask, Submission } from '../types';
+import {
+  computeSimilarityAnalysis,
+  formatDateVi,
+  formatTimeShort,
+} from '../utils/vietnamese';
+import { CompareSubmissionsModal } from './CompareSubmissionsModal';
 import { MediaPreview } from './MediaPreview';
 import { MindmapViewer } from './MindmapViewer';
 
@@ -39,6 +46,7 @@ interface TeacherViewProps {
   onDeleteTask: (task: StudyTask) => Promise<void>;
   onOpenCopyTasks: () => void;
   onOpenStudentsModal: () => void;
+  onOpenDataSettings: () => void;
   onLockTeacherMode: () => void;
 }
 
@@ -58,6 +66,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
   onDeleteTask,
   onOpenCopyTasks,
   onOpenStudentsModal,
+  onOpenDataSettings,
   onLockTeacherMode,
 }) => {
   const dayTasks = useMemo(
@@ -71,6 +80,8 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
   const [selectedStudentIdForInspect, setSelectedStudentIdForInspect] = useState<string | null>(null);
   const [showSuggestedMindmap, setShowSuggestedMindmap] = useState(false);
   const [copiedNotice, setCopiedNotice] = useState<string | null>(null);
+  const [comparingPair, setComparingPair] = useState<DuplicatePair | null>(null);
+  const [dupScope, setDupScope] = useState<'subject' | 'all_day'>('subject');
 
   useEffect(() => {
     if (dayTasks.length === 0) {
@@ -89,7 +100,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
     [dayTasks, selectedTaskId],
   );
 
-  // Map submissions per subject on selectedDate
+  // Map submissions per subject on selectedDate (submissions is sorted newest-first, so keep first seen per student)
   const submissionsBySubject = useMemo(() => {
     const map = new Map<string, Map<string, Submission>>();
     for (const sub of submissions) {
@@ -100,7 +111,9 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
         subMap = new Map();
         map.set(key, subMap);
       }
-      subMap.set(sub.studentId, sub);
+      if (!subMap.has(sub.studentId)) {
+        subMap.set(sub.studentId, sub);
+      }
     }
     return map;
   }, [submissions, selectedDate]);
@@ -115,10 +128,19 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
     [activeSubjectSubMap],
   );
 
-  const similarityMap = useMemo<Record<string, SimilarityMatch[]>>(
-    () => computeSimilarityMap(activeSubjectSubList),
-    [activeSubjectSubList],
-  );
+  const { similarityMap, duplicatePairs } = useMemo<{
+    similarityMap: Record<string, SimilarityMatch[]>;
+    duplicatePairs: DuplicatePair[];
+  }>(() => computeSimilarityAnalysis(activeSubjectSubList), [activeSubjectSubList]);
+
+  const allDayDuplicatePairs = useMemo(() => {
+    const pairs: DuplicatePair[] = [];
+    for (const subMap of submissionsBySubject.values()) {
+      const res = computeSimilarityAnalysis(Array.from(subMap.values()));
+      pairs.push(...res.duplicatePairs);
+    }
+    return pairs.sort((a, b) => b.score - a.score);
+  }, [submissionsBySubject]);
 
   const submittedCount = useMemo(() => {
     let c = 0;
@@ -275,6 +297,14 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
             >
               <Users className="h-4 w-4" />
               Danh sách 44 HS
+            </button>
+            <button
+              type="button"
+              onClick={onOpenDataSettings}
+              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs sm:text-sm font-medium text-slate-700 transition-colors hover:bg-slate-50 whitespace-nowrap"
+            >
+              <Database className="h-4 w-4" />
+              Cài đặt dữ liệu
             </button>
             <button
               type="button"
@@ -482,6 +512,109 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                 )}
               </div>
 
+              {/* Duplicate Check Summary Panel */}
+              <div className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-5 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <AlertTriangle
+                      className={`h-4 w-4 shrink-0 ${
+                        (dupScope === 'subject' ? duplicatePairs : allDayDuplicatePairs).length > 0
+                          ? 'text-rose-600'
+                          : 'text-emerald-600'
+                      }`}
+                    />
+                    <h3 className="text-sm font-bold text-slate-900">
+                      Đối chiếu trùng lặp bài nộp ({dupScope === 'subject' ? activeTask.subject : 'Tất cả môn trong ngày'})
+                    </h3>
+                  </div>
+
+                  <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-1">
+                    <button
+                      type="button"
+                      onClick={() => setDupScope('subject')}
+                      className={`rounded-md px-2.5 py-1 text-xs font-semibold transition-colors whitespace-nowrap tabular-nums ${
+                        dupScope === 'subject' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
+                      }`}
+                    >
+                      Môn hiện tại ({duplicatePairs.length})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setDupScope('all_day')}
+                      className={`rounded-md px-2.5 py-1 text-xs font-semibold transition-colors whitespace-nowrap tabular-nums ${
+                        dupScope === 'all_day' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
+                      }`}
+                    >
+                      Cả ngày ({allDayDuplicatePairs.length})
+                    </button>
+                  </div>
+                </div>
+
+                {(() => {
+                  const list = dupScope === 'subject' ? duplicatePairs : allDayDuplicatePairs;
+                  if (list.length === 0) {
+                    return (
+                      <p className="text-xs text-slate-500">
+                        Đã rà soát nội dung văn bản (chuẩn hóa Unicode NFC) và tệp đính kèm (tên, dung lượng, mã băm) của{' '}
+                        <span className="font-semibold tabular-nums">{activeSubjectSubList.length}</span> bài nộp: chưa phát hiện cặp học sinh trùng lặp.
+                      </p>
+                    );
+                  }
+                  return (
+                    <div className="divide-y divide-slate-100 rounded-xl border border-slate-200 overflow-hidden">
+                      {list.map((pair) => (
+                        <div
+                          key={pair.pairId}
+                          className={`flex flex-col gap-2.5 px-3.5 py-3 sm:flex-row sm:items-center sm:justify-between ${
+                            pair.level === 'high' ? 'bg-rose-50/50' : 'bg-amber-50/40'
+                          }`}
+                        >
+                          <div className="min-w-0 space-y-0.5">
+                            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-sm font-bold text-slate-900">
+                              <span>{pair.subA.studentName}</span>
+                              <span className="text-slate-400">↔</span>
+                              <span>{pair.subB.studentName}</span>
+                              <span
+                                className={`font-mono text-xs tabular-nums ${
+                                  pair.level === 'high' ? 'text-rose-700' : 'text-amber-700'
+                                }`}
+                              >
+                                ({pair.score}%)
+                              </span>
+                            </div>
+                            <p className="text-xs text-slate-600">
+                              <span className="font-semibold text-blue-700">{pair.subject}</span>
+                              <span aria-hidden="true"> · </span>
+                              <span
+                                className={`font-semibold ${
+                                  pair.level === 'high' ? 'text-rose-700' : 'text-amber-800'
+                                }`}
+                              >
+                                {pair.reasonLabel}
+                              </span>
+                              {pair.fileMatchDetail
+                                ? ` · ${pair.fileMatchDetail}`
+                                : pair.sharedKeywords.length > 0
+                                  ? ` · Ý trùng: ${pair.sharedKeywords.slice(0, 4).join(', ')}`
+                                  : ''}
+                            </p>
+                          </div>
+
+                          <button
+                            type="button"
+                            onClick={() => setComparingPair(pair)}
+                            className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-800 transition-colors hover:bg-slate-50 whitespace-nowrap"
+                          >
+                            <Columns2 className="h-3.5 w-3.5 text-blue-700" />
+                            So sánh song song
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  );
+                })()}
+              </div>
+
               {/* Filter & Split Roster + Submission Inspector */}
               <div className="grid gap-5 lg:grid-cols-12 items-start">
                 {/* Left: 44-student list */}
@@ -578,10 +711,18 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                               </div>
 
                               {topMatch && (
-                                <div className="mt-1 flex items-center gap-1.5 pl-8 text-xs font-medium text-amber-800">
-                                  <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600" />
+                                <div
+                                  className={`mt-1 flex items-center gap-1.5 pl-8 text-xs font-medium ${
+                                    topMatch.level === 'high' ? 'text-rose-700' : 'text-amber-800'
+                                  }`}
+                                >
+                                  <AlertTriangle
+                                    className={`h-3.5 w-3.5 shrink-0 ${
+                                      topMatch.level === 'high' ? 'text-rose-600' : 'text-amber-600'
+                                    }`}
+                                  />
                                   <span className="truncate">
-                                    Trùng ý {topMatch.level === 'high' ? 'cao' : 'vừa'} ({topMatch.score}%) với{' '}
+                                    {topMatch.reasonLabel} ({topMatch.score}%) với{' '}
                                     {topMatch.otherStudentName}
                                   </span>
                                 </div>
@@ -665,27 +806,57 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
 
                       {/* Similarity Check Alert */}
                       {inspectedMatches.length > 0 && (
-                        <div className="rounded-xl border border-amber-200 bg-amber-50 p-3.5 space-y-2">
-                          <div className="flex items-center gap-2 text-xs font-bold text-amber-900">
-                            <AlertTriangle className="h-4 w-4 text-amber-600 shrink-0" />
+                        <div className="rounded-xl border border-rose-200 bg-rose-50/70 p-3.5 space-y-2.5">
+                          <div className="flex items-center gap-2 text-xs font-bold text-rose-900">
+                            <AlertTriangle className="h-4 w-4 text-rose-600 shrink-0" />
                             <span>
-                              Đối chiếu trùng ý cùng ngày & môn ({inspectedMatches.length} bài tương đồng)
+                              Phát hiện {inspectedMatches.length} bài trùng lặp / tương đồng cùng ngày & môn
                             </span>
                           </div>
-                          <ul className="space-y-1.5">
-                            {inspectedMatches.slice(0, 4).map((m) => (
-                              <li key={m.otherSubmissionId} className="text-xs text-amber-950">
-                                <span className="font-semibold">
-                                  {m.otherStudentName} ({m.score}%)
-                                </span>
-                                {m.sharedKeywords.length > 0 && (
-                                  <span className="text-amber-800">
-                                    {' '}
-                                    — Trùng ý: {m.sharedKeywords.join(', ')}
-                                  </span>
-                                )}
-                              </li>
-                            ))}
+                          <ul className="space-y-2">
+                            {inspectedMatches.slice(0, 4).map((m) => {
+                              const matchedPair = duplicatePairs.find(
+                                (p) =>
+                                  (p.subA.submissionId === inspectedSubmission.submissionId &&
+                                    p.subB.submissionId === m.otherSubmissionId) ||
+                                  (p.subB.submissionId === inspectedSubmission.submissionId &&
+                                    p.subA.submissionId === m.otherSubmissionId),
+                              );
+                              return (
+                                <li
+                                  key={m.otherSubmissionId}
+                                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-white/80 px-2.5 py-2 text-xs text-slate-900"
+                                >
+                                  <div className="min-w-0 flex-1">
+                                    <p className="font-semibold">
+                                      {m.otherStudentName}{' '}
+                                      <span className="font-mono text-rose-700 tabular-nums">
+                                        ({m.score}%)
+                                      </span>{' '}
+                                      · {m.reasonLabel}
+                                    </p>
+                                    {m.fileMatchDetail && (
+                                      <p className="text-[11px] text-slate-600">{m.fileMatchDetail}</p>
+                                    )}
+                                    {m.sharedKeywords.length > 0 && (
+                                      <p className="text-[11px] text-slate-600">
+                                        Ý trùng: {m.sharedKeywords.join(', ')}
+                                      </p>
+                                    )}
+                                  </div>
+                                  {matchedPair && (
+                                    <button
+                                      type="button"
+                                      onClick={() => setComparingPair(matchedPair)}
+                                      className="inline-flex shrink-0 items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-800 hover:bg-slate-50 whitespace-nowrap"
+                                    >
+                                      <Columns2 className="h-3 w-3 text-blue-700" />
+                                      So sánh song song
+                                    </button>
+                                  )}
+                                </li>
+                              );
+                            })}
                           </ul>
                         </div>
                       )}
@@ -722,6 +893,18 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
             </section>
           )}
         </>
+      )}
+
+      {comparingPair && (
+        <CompareSubmissionsModal
+          pair={comparingPair}
+          lessonTitle={
+            dayTasks.find(
+              (t) => t.subject.toLowerCase() === comparingPair.subject.toLowerCase(),
+            )?.lessonTitle
+          }
+          onClose={() => setComparingPair(null)}
+        />
       )}
     </div>
   );
