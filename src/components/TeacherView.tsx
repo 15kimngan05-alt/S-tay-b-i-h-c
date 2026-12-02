@@ -1,0 +1,728 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  AlertTriangle,
+  BookPlus,
+  Calendar,
+  CheckCircle2,
+  ClipboardCopy,
+  Clock,
+  Copy,
+  Edit3,
+  FileAudio,
+  GitBranch,
+  Image as ImageIcon,
+  Lock,
+  RefreshCw,
+  Search,
+  Trash2,
+  Users,
+  Video,
+  X,
+} from 'lucide-react';
+import { FIXED_CLASS_SIZE } from '../data/defaultStudents';
+import { SimilarityMatch, Student, StudyTask, Submission } from '../types';
+import { computeSimilarityMap, formatDateVi, formatTimeShort } from '../utils/vietnamese';
+import { MediaPreview } from './MediaPreview';
+import { MindmapViewer } from './MindmapViewer';
+
+interface TeacherViewProps {
+  className: string;
+  students: Student[];
+  selectedDate: string;
+  onSelectDate: (date: string) => void;
+  tasks: StudyTask[];
+  submissions: Submission[];
+  syncing: boolean;
+  onSyncNow: () => Promise<void>;
+  onOpenAddTask: () => void;
+  onOpenEditTask: (task: StudyTask) => void;
+  onDeleteTask: (task: StudyTask) => Promise<void>;
+  onOpenCopyTasks: () => void;
+  onOpenStudentsModal: () => void;
+  onLockTeacherMode: () => void;
+}
+
+type StudentFilter = 'all' | 'missing' | 'submitted' | 'similarity';
+
+export const TeacherView: React.FC<TeacherViewProps> = ({
+  className,
+  students,
+  selectedDate,
+  onSelectDate,
+  tasks,
+  submissions,
+  syncing,
+  onSyncNow,
+  onOpenAddTask,
+  onOpenEditTask,
+  onDeleteTask,
+  onOpenCopyTasks,
+  onOpenStudentsModal,
+  onLockTeacherMode,
+}) => {
+  const dayTasks = useMemo(
+    () => tasks.filter((t) => t.date === selectedDate),
+    [tasks, selectedDate],
+  );
+
+  const [selectedTaskId, setSelectedTaskId] = useState<string>('');
+  const [filter, setFilter] = useState<StudentFilter>('all');
+  const [searchTerm, setSearchTerm] = useState('');
+  const [selectedStudentIdForInspect, setSelectedStudentIdForInspect] = useState<string | null>(null);
+  const [showSuggestedMindmap, setShowSuggestedMindmap] = useState(false);
+  const [copiedNotice, setCopiedNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (dayTasks.length === 0) {
+      setSelectedTaskId('');
+      setSelectedStudentIdForInspect(null);
+      return;
+    }
+    if (!dayTasks.some((t) => t.taskId === selectedTaskId)) {
+      setSelectedTaskId(dayTasks[0].taskId);
+      setSelectedStudentIdForInspect(null);
+    }
+  }, [dayTasks, selectedTaskId]);
+
+  const activeTask = useMemo(
+    () => dayTasks.find((t) => t.taskId === selectedTaskId) || null,
+    [dayTasks, selectedTaskId],
+  );
+
+  // Map submissions per subject on selectedDate
+  const submissionsBySubject = useMemo(() => {
+    const map = new Map<string, Map<string, Submission>>();
+    for (const sub of submissions) {
+      if (sub.date !== selectedDate) continue;
+      const key = sub.subject.toLowerCase();
+      let subMap = map.get(key);
+      if (!subMap) {
+        subMap = new Map();
+        map.set(key, subMap);
+      }
+      subMap.set(sub.studentId, sub);
+    }
+    return map;
+  }, [submissions, selectedDate]);
+
+  const activeSubjectSubMap = useMemo(() => {
+    if (!activeTask) return new Map<string, Submission>();
+    return submissionsBySubject.get(activeTask.subject.toLowerCase()) || new Map<string, Submission>();
+  }, [activeTask, submissionsBySubject]);
+
+  const activeSubjectSubList = useMemo(
+    () => Array.from(activeSubjectSubMap.values()),
+    [activeSubjectSubMap],
+  );
+
+  const similarityMap = useMemo<Record<string, SimilarityMatch[]>>(
+    () => computeSimilarityMap(activeSubjectSubList),
+    [activeSubjectSubList],
+  );
+
+  const submittedCount = useMemo(() => {
+    let c = 0;
+    for (const st of students) {
+      if (activeSubjectSubMap.has(st.id)) c++;
+    }
+    return c;
+  }, [students, activeSubjectSubMap]);
+
+  const missingCount = Math.max(0, FIXED_CLASS_SIZE - submittedCount);
+
+  const flaggedSimilarityCount = useMemo(() => {
+    let c = 0;
+    for (const st of students) {
+      const sub = activeSubjectSubMap.get(st.id);
+      if (sub && (similarityMap[sub.submissionId]?.length || 0) > 0) c++;
+    }
+    return c;
+  }, [students, activeSubjectSubMap, similarityMap]);
+
+  const filteredStudents = useMemo(() => {
+    const q = searchTerm.trim().toLowerCase();
+    return students.filter((st) => {
+      const sub = activeSubjectSubMap.get(st.id);
+      if (filter === 'missing' && sub) return false;
+      if (filter === 'submitted' && !sub) return false;
+      if (filter === 'similarity') {
+        if (!sub || (similarityMap[sub.submissionId]?.length || 0) === 0) return false;
+      }
+      if (q) {
+        const numStr = String(st.stt).padStart(2, '0');
+        return st.name.toLowerCase().includes(q) || numStr.includes(q) || st.id.toLowerCase().includes(q);
+      }
+      return true;
+    });
+  }, [students, activeSubjectSubMap, filter, searchTerm, similarityMap]);
+
+  const inspectedStudent = useMemo(
+    () => students.find((s) => s.id === selectedStudentIdForInspect) || null,
+    [students, selectedStudentIdForInspect],
+  );
+  const inspectedSubmission = inspectedStudent
+    ? activeSubjectSubMap.get(inspectedStudent.id) || null
+    : null;
+  const inspectedMatches = inspectedSubmission
+    ? similarityMap[inspectedSubmission.submissionId] || []
+    : [];
+
+  const handleCopyReminder = async () => {
+    if (!activeTask) return;
+    const missingList = students.filter((st) => !activeSubjectSubMap.has(st.id));
+    if (missingList.length === 0) {
+      setCopiedNotice('Cả 44/44 học sinh đã nộp đủ môn này.');
+      window.setTimeout(() => setCopiedNotice(null), 4000);
+      return;
+    }
+
+    const lines = [
+      `Nhắc nhở ôn bài (${formatDateVi(selectedDate)})`,
+      `Môn: ${activeTask.subject} — ${activeTask.lessonTitle}`,
+      activeTask.deadline ? `Hạn nộp: ${activeTask.deadline}` : '',
+      `Danh sách ${missingList.length} bạn chưa nộp bài:`,
+      ...missingList.map((s) => `- ${String(s.stt).padStart(2, '0')}. ${s.name}`),
+    ].filter(Boolean);
+
+    try {
+      await navigator.clipboard.writeText(lines.join('\n'));
+      setCopiedNotice(`Đã sao chép danh sách ${missingList.length} học sinh chưa nộp vào bộ nhớ tạm.`);
+    } catch {
+      setCopiedNotice(`Còn ${missingList.length} học sinh chưa nộp môn ${activeTask.subject}.`);
+    }
+    window.setTimeout(() => setCopiedNotice(null), 5000);
+  };
+
+  const renderTypeLabel = (type: Submission['type']) => {
+    switch (type) {
+      case 'mindmap':
+        return (
+          <span className="inline-flex items-center gap-1 text-xs font-medium text-blue-700">
+            <GitBranch className="h-3.5 w-3.5" /> Sơ đồ nhánh
+          </span>
+        );
+      case 'image':
+        return (
+          <span className="inline-flex items-center gap-1 text-xs font-medium text-indigo-700">
+            <ImageIcon className="h-3.5 w-3.5" /> Hình ảnh
+          </span>
+        );
+      case 'audio':
+        return (
+          <span className="inline-flex items-center gap-1 text-xs font-medium text-teal-700">
+            <FileAudio className="h-3.5 w-3.5" /> Âm thanh
+          </span>
+        );
+      case 'video':
+        return (
+          <span className="inline-flex items-center gap-1 text-xs font-medium text-violet-700">
+            <Video className="h-3.5 w-3.5" /> Video
+          </span>
+        );
+    }
+  };
+
+  return (
+    <div className="space-y-5">
+      {/* Top Toolbar */}
+      <section className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-5">
+        <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
+          <div className="flex flex-wrap items-center gap-3">
+            <div>
+              <p className="text-xs font-semibold text-slate-500">{className}</p>
+              <h2 className="text-lg font-bold text-slate-900">
+                Bảng theo dõi ngày {formatDateVi(selectedDate)}
+              </h2>
+            </div>
+            <div className="flex items-center gap-2">
+              <label htmlFor="teacher-date" className="sr-only">
+                Chọn ngày
+              </label>
+              <div className="relative">
+                <Calendar className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-slate-400" />
+                <input
+                  id="teacher-date"
+                  type="date"
+                  value={selectedDate}
+                  onChange={(e) => onSelectDate(e.target.value)}
+                  className="min-h-[40px] rounded-xl border border-slate-300 bg-white py-1.5 pr-3 pl-9 text-sm font-semibold text-slate-900 focus:border-blue-600 focus:outline-none"
+                />
+              </div>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={onOpenAddTask}
+              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-blue-700 px-3.5 py-2 text-xs sm:text-sm font-semibold text-white transition-colors hover:bg-blue-800 whitespace-nowrap"
+            >
+              <BookPlus className="h-4 w-4" />
+              + Thêm môn / nhiệm vụ
+            </button>
+            <button
+              type="button"
+              onClick={onOpenCopyTasks}
+              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs sm:text-sm font-medium text-slate-700 transition-colors hover:bg-slate-50 whitespace-nowrap"
+            >
+              <Copy className="h-4 w-4" />
+              Sao chép từ ngày khác
+            </button>
+            <button
+              type="button"
+              onClick={onOpenStudentsModal}
+              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs sm:text-sm font-medium text-slate-700 transition-colors hover:bg-slate-50 whitespace-nowrap"
+            >
+              <Users className="h-4 w-4" />
+              Danh sách 44 HS
+            </button>
+            <button
+              type="button"
+              onClick={onSyncNow}
+              disabled={syncing}
+              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-slate-300 bg-slate-50 px-3.5 py-2 text-xs sm:text-sm font-semibold text-slate-800 transition-colors hover:bg-slate-100 disabled:opacity-60 whitespace-nowrap"
+            >
+              <RefreshCw className={`h-4 w-4 ${syncing ? 'animate-spin' : ''}`} />
+              {syncing ? 'Đang đồng bộ...' : 'Đồng bộ / Làm mới'}
+            </button>
+            <button
+              type="button"
+              onClick={onLockTeacherMode}
+              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2 text-xs sm:text-sm font-semibold text-rose-700 transition-colors hover:bg-rose-100 whitespace-nowrap"
+            >
+              <Lock className="h-4 w-4" />
+              Khóa / Thoát chế độ giáo viên
+            </button>
+          </div>
+        </div>
+      </section>
+
+      {copiedNotice && (
+        <div className="flex items-center justify-between gap-2 rounded-xl border border-blue-200 bg-blue-50 px-4 py-2.5 text-xs sm:text-sm font-medium text-blue-900">
+          <span>{copiedNotice}</span>
+          <button type="button" onClick={() => setCopiedNotice(null)}>
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+      )}
+
+      {/* Subject Switcher for Selected Date */}
+      {dayTasks.length === 0 ? (
+        <div className="rounded-2xl border border-dashed border-slate-300 bg-white px-6 py-12 text-center">
+          <h3 className="text-base font-bold text-slate-900">
+            Chưa có môn học nào được giao cho ngày {formatDateVi(selectedDate)}
+          </h3>
+          <p className="mt-1 text-sm text-slate-500">
+            Thầy/cô có thể thêm số lượng môn tùy ý cho ngày này hoặc sao chép nhanh từ ngày trước đó.
+          </p>
+          <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
+            <button
+              type="button"
+              onClick={onOpenAddTask}
+              className="inline-flex items-center gap-2 rounded-xl bg-blue-700 px-4 py-2.5 text-sm font-semibold text-white hover:bg-blue-800"
+            >
+              <BookPlus className="h-4 w-4" />
+              + Thêm môn / nhiệm vụ đầu tiên
+            </button>
+            <button
+              type="button"
+              onClick={onOpenCopyTasks}
+              className="inline-flex items-center gap-2 rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm font-medium text-slate-700 hover:bg-slate-50"
+            >
+              <Copy className="h-4 w-4" />
+              Sao chép từ ngày khác
+            </button>
+          </div>
+        </div>
+      ) : (
+        <>
+          <section className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+            {dayTasks.map((task) => {
+              const subMap = submissionsBySubject.get(task.subject.toLowerCase());
+              const done = subMap
+                ? students.filter((st) => subMap.has(st.id)).length
+                : 0;
+              const missing = Math.max(0, FIXED_CLASS_SIZE - done);
+              const active = task.taskId === activeTask?.taskId;
+
+              return (
+                <div
+                  key={task.taskId}
+                  onClick={() => {
+                    setSelectedTaskId(task.taskId);
+                    setSelectedStudentIdForInspect(null);
+                  }}
+                  role="button"
+                  tabIndex={0}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      setSelectedTaskId(task.taskId);
+                      setSelectedStudentIdForInspect(null);
+                    }
+                  }}
+                  className={`cursor-pointer rounded-2xl border p-4 transition-colors ${
+                    active
+                      ? 'border-blue-600 bg-blue-50/50 ring-1 ring-blue-600'
+                      : 'border-slate-200 bg-white hover:border-slate-300'
+                  }`}
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="text-xs font-bold text-blue-700">{task.subject}</p>
+                      <h3 className="mt-0.5 truncate text-sm font-bold text-slate-900">
+                        {task.lessonTitle}
+                      </h3>
+                    </div>
+                    <div
+                      className="flex items-center gap-1 shrink-0"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => onOpenEditTask(task)}
+                        title="Sửa môn / nhiệm vụ"
+                        className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+                      >
+                        <Edit3 className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onDeleteTask(task)}
+                        title="Xóa môn / nhiệm vụ"
+                        className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-slate-400 hover:bg-rose-50 hover:text-rose-600"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="mt-3 flex items-center justify-between text-xs tabular-nums">
+                    <span className="font-semibold text-emerald-700">
+                      {done} / {FIXED_CLASS_SIZE} đã nộp
+                    </span>
+                    <span className="font-medium text-amber-700">
+                      {missing} / {FIXED_CLASS_SIZE} chưa nộp
+                    </span>
+                  </div>
+                  <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-200">
+                    <div
+                      className="h-full rounded-full bg-emerald-600 transition-all"
+                      style={{ width: `${Math.round((done / FIXED_CLASS_SIZE) * 100)}%` }}
+                    />
+                  </div>
+                </div>
+              );
+            })}
+          </section>
+
+          {/* Active Subject Details + 44-Student Roster & Inspector */}
+          {activeTask && (
+            <section className="space-y-4">
+              {/* Subject Header & Quick Actions */}
+              <div className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-5">
+                <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                  <div className="space-y-1">
+                    <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-slate-500">
+                      <span className="font-bold text-blue-700">{activeTask.subject}</span>
+                      <span aria-hidden="true">·</span>
+                      <span className="tabular-nums font-semibold text-emerald-700">
+                        {submittedCount} / {FIXED_CLASS_SIZE} học sinh đã nộp
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span className="tabular-nums font-semibold text-amber-700">
+                        {missingCount} / {FIXED_CLASS_SIZE} chưa nộp
+                      </span>
+                      {activeTask.deadline && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="inline-flex items-center gap-1 tabular-nums">
+                            <Clock className="h-3.5 w-3.5" /> Hạn {activeTask.deadline}
+                          </span>
+                        </>
+                      )}
+                    </div>
+                    <h3 className="text-base sm:text-lg font-bold text-slate-900">
+                      {activeTask.lessonTitle}
+                    </h3>
+                    {activeTask.focusContent && (
+                      <p className="text-sm text-slate-600">{activeTask.focusContent}</p>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    {activeTask.suggestedMindmap.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setShowSuggestedMindmap(!showSuggestedMindmap)}
+                        className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+                      >
+                        <GitBranch className="h-3.5 w-3.5 text-blue-700" />
+                        {showSuggestedMindmap ? 'Ẩn sơ đồ gợi ý' : 'Xem sơ đồ gợi ý'}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={handleCopyReminder}
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-xs font-semibold text-amber-900 hover:bg-amber-100 whitespace-nowrap"
+                    >
+                      <ClipboardCopy className="h-3.5 w-3.5" />
+                      Nhắc {missingCount} HS chưa nộp
+                    </button>
+                  </div>
+                </div>
+
+                {showSuggestedMindmap && (
+                  <div className="mt-4 border-t border-slate-200 pt-4">
+                    <MindmapViewer
+                      centerTitle={`${activeTask.subject}: ${activeTask.lessonTitle}`}
+                      branches={activeTask.suggestedMindmap}
+                    />
+                  </div>
+                )}
+              </div>
+
+              {/* Filter & Split Roster + Submission Inspector */}
+              <div className="grid gap-5 lg:grid-cols-12 items-start">
+                {/* Left: 44-student list */}
+                <div className="lg:col-span-7 rounded-2xl border border-slate-200 bg-white overflow-hidden">
+                  <div className="border-b border-slate-200 p-3.5 sm:p-4 space-y-3">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setFilter('all')}
+                        className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap tabular-nums ${
+                          filter === 'all'
+                            ? 'bg-slate-900 text-white'
+                            : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                        }`}
+                      >
+                        Tất cả ({FIXED_CLASS_SIZE})
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setFilter('missing')}
+                        className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap tabular-nums ${
+                          filter === 'missing'
+                            ? 'bg-amber-600 text-white'
+                            : 'bg-amber-50 text-amber-800 hover:bg-amber-100'
+                        }`}
+                      >
+                        Chưa nộp ({missingCount})
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setFilter('submitted')}
+                        className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap tabular-nums ${
+                          filter === 'submitted'
+                            ? 'bg-emerald-700 text-white'
+                            : 'bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
+                        }`}
+                      >
+                        Đã nộp ({submittedCount})
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setFilter('similarity')}
+                        className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap tabular-nums ${
+                          filter === 'similarity'
+                            ? 'bg-rose-700 text-white'
+                            : 'bg-rose-50 text-rose-800 hover:bg-rose-100'
+                        }`}
+                      >
+                        Trùng ý ({flaggedSimilarityCount})
+                      </button>
+                    </div>
+
+                    <div className="relative">
+                      <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-slate-400" />
+                      <input
+                        type="text"
+                        value={searchTerm}
+                        onChange={(e) => setSearchTerm(e.target.value)}
+                        placeholder="Tìm theo tên hoặc số thứ tự (01–44)..."
+                        className="w-full rounded-xl border border-slate-200 bg-slate-50 py-2 pr-3 pl-9 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:bg-white focus:outline-none"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="max-h-[560px] divide-y divide-slate-100 overflow-y-auto">
+                    {filteredStudents.length === 0 ? (
+                      <div className="p-8 text-center text-sm text-slate-500">
+                        Không có học sinh nào khớp với bộ lọc hiện tại.
+                      </div>
+                    ) : (
+                      filteredStudents.map((st) => {
+                        const sub = activeSubjectSubMap.get(st.id);
+                        const matches = sub ? similarityMap[sub.submissionId] || [] : [];
+                        const topMatch = matches[0];
+                        const isSelected = selectedStudentIdForInspect === st.id;
+
+                        return (
+                          <button
+                            key={st.id}
+                            type="button"
+                            onClick={() => setSelectedStudentIdForInspect(st.id)}
+                            className={`flex w-full items-center justify-between gap-3 px-4 py-3 text-left transition-colors ${
+                              isSelected ? 'bg-blue-50/80' : 'hover:bg-slate-50'
+                            }`}
+                          >
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-2.5">
+                                <span className="w-6 shrink-0 font-mono text-xs font-semibold text-slate-400 tabular-nums">
+                                  {String(st.stt).padStart(2, '0')}
+                                </span>
+                                <span className="truncate text-sm font-semibold text-slate-900">
+                                  {st.name}
+                                </span>
+                              </div>
+
+                              {topMatch && (
+                                <div className="mt-1 flex items-center gap-1.5 pl-8 text-xs font-medium text-amber-800">
+                                  <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600" />
+                                  <span className="truncate">
+                                    Trùng ý {topMatch.level === 'high' ? 'cao' : 'vừa'} ({topMatch.score}%) với{' '}
+                                    {topMatch.otherStudentName}
+                                  </span>
+                                </div>
+                              )}
+                            </div>
+
+                            <div className="shrink-0 text-right">
+                              {sub ? (
+                                <div className="space-y-0.5">
+                                  {renderTypeLabel(sub.type)}
+                                  <p className="font-mono text-[11px] text-slate-500 tabular-nums">
+                                    {formatTimeShort(sub.submittedAt)}
+                                    {sub.syncStatus === 'pending' ? ' · Chờ' : ''}
+                                  </p>
+                                </div>
+                              ) : (
+                                <span className="text-xs font-semibold text-amber-700">Chưa nộp</span>
+                              )}
+                            </div>
+                          </button>
+                        );
+                      })
+                    )}
+                  </div>
+                </div>
+
+                {/* Right: Submission Detail Inspector */}
+                <div className="lg:col-span-5 rounded-2xl border border-slate-200 bg-white p-4 sm:p-5">
+                  {!inspectedStudent ? (
+                    <div className="py-12 text-center text-sm text-slate-500">
+                      Chọn một học sinh trong danh sách 44 em để xem chi tiết bài nộp, ảnh, âm thanh, video và đối chiếu trùng ý.
+                    </div>
+                  ) : !inspectedSubmission ? (
+                    <div className="space-y-3 py-6 text-center">
+                      <p className="font-mono text-xs font-semibold text-slate-400">
+                        STT {String(inspectedStudent.stt).padStart(2, '0')} · {inspectedStudent.id}
+                      </p>
+                      <h4 className="text-base font-bold text-slate-900">{inspectedStudent.name}</h4>
+                      <p className="text-sm text-amber-700 font-medium">
+                        Chưa nộp bài môn {activeTask.subject} cho ngày {formatDateVi(selectedDate)}.
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="space-y-4">
+                      <div className="flex items-start justify-between gap-2 border-b border-slate-100 pb-3">
+                        <div>
+                          <p className="text-xs text-slate-500 tabular-nums">
+                            STT {String(inspectedStudent.stt).padStart(2, '0')} · Nộp lúc{' '}
+                            {formatTimeShort(inspectedSubmission.submittedAt)}
+                          </p>
+                          <h4 className="text-base font-bold text-slate-900">
+                            {inspectedStudent.name}
+                          </h4>
+                          <div className="mt-1 flex flex-wrap items-center gap-2 text-xs">
+                            {renderTypeLabel(inspectedSubmission.type)}
+                            <span aria-hidden="true" className="text-slate-300">
+                              ·
+                            </span>
+                            <span
+                              className={
+                                inspectedSubmission.syncStatus === 'synced'
+                                  ? 'inline-flex items-center gap-1 font-medium text-emerald-700'
+                                  : 'font-medium text-amber-700'
+                              }
+                            >
+                              <CheckCircle2 className="h-3.5 w-3.5" />
+                              {inspectedSubmission.syncStatus === 'synced'
+                                ? 'Đã lưu Google Sheets / Drive'
+                                : 'Đang lưu tạm cục bộ'}
+                            </span>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setSelectedStudentIdForInspect(null)}
+                          className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 lg:hidden"
+                        >
+                          <X className="h-4 w-4" />
+                        </button>
+                      </div>
+
+                      {/* Similarity Check Alert */}
+                      {inspectedMatches.length > 0 && (
+                        <div className="rounded-xl border border-amber-200 bg-amber-50 p-3.5 space-y-2">
+                          <div className="flex items-center gap-2 text-xs font-bold text-amber-900">
+                            <AlertTriangle className="h-4 w-4 text-amber-600 shrink-0" />
+                            <span>
+                              Đối chiếu trùng ý cùng ngày & môn ({inspectedMatches.length} bài tương đồng)
+                            </span>
+                          </div>
+                          <ul className="space-y-1.5">
+                            {inspectedMatches.slice(0, 4).map((m) => (
+                              <li key={m.otherSubmissionId} className="text-xs text-amber-950">
+                                <span className="font-semibold">
+                                  {m.otherStudentName} ({m.score}%)
+                                </span>
+                                {m.sharedKeywords.length > 0 && (
+                                  <span className="text-amber-800">
+                                    {' '}
+                                    — Trùng ý: {m.sharedKeywords.join(', ')}
+                                  </span>
+                                )}
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+
+                      {/* Media Player / Lightbox */}
+                      <MediaPreview submission={inspectedSubmission} />
+
+                      {/* Main Keywords */}
+                      {inspectedSubmission.keywords && (
+                        <div className="rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5">
+                          <p className="text-xs font-semibold text-slate-600">Các ý / từ khóa chính:</p>
+                          <p className="mt-1 text-sm text-slate-900">{inspectedSubmission.keywords}</p>
+                        </div>
+                      )}
+
+                      {/* Branch Mindmap */}
+                      {inspectedSubmission.mindmapBranches.length > 0 && (
+                        <div>
+                          <p className="mb-2 text-xs font-semibold text-slate-600">
+                            Chi tiết sơ đồ nhánh đã nộp:
+                          </p>
+                          <MindmapViewer
+                            centerTitle={`${activeTask.subject} — ${inspectedStudent.name}`}
+                            branches={inspectedSubmission.mindmapBranches}
+                            highlightKeywords={inspectedMatches[0]?.sharedKeywords || []}
+                            compact
+                          />
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </div>
+            </section>
+          )}
+        </>
+      )}
+    </div>
+  );
+};

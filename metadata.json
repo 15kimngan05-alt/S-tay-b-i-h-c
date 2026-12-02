@@ -1,0 +1,6 @@
+{
+  "name": "Sổ Tay Ôn Bài - Lớp Chủ Nhiệm 44",
+  "description": "Ứng dụng quản lý học bài cũ qua sơ đồ tư duy dành cho giáo viên chủ nhiệm và lớp cố định 44 học sinh, đồng bộ Google Sheets và Google Drive.",
+  "requestFramePermissions": ["microphone", "camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

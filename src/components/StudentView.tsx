@@ -1,0 +1,780 @@
+import React, { useMemo, useState } from 'react';
+import {
+  BookOpen,
+  Calendar,
+  Camera,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Clock,
+  FileAudio,
+  GitBranch,
+  Image as ImageIcon,
+  Lightbulb,
+  Link2,
+  Send,
+  Upload,
+  UserCheck,
+  Video,
+  X,
+} from 'lucide-react';
+import { generateSuggestedMindmap } from '../data/defaultStudents';
+import {
+  MindmapBranch,
+  Student,
+  StudyTask,
+  Submission,
+  SubmissionType,
+} from '../types';
+import { EncodedMedia, prepareFileForUpload, prepareImageForUpload } from '../utils/media';
+import { formatDateVi, formatTimeShort } from '../utils/vietnamese';
+import { AudioRecorder } from './AudioRecorder';
+import { MediaPreview } from './MediaPreview';
+import { MindmapEditor } from './MindmapEditor';
+import { MindmapViewer } from './MindmapViewer';
+
+interface StudentViewProps {
+  students: Student[];
+  selectedStudentId: string;
+  onSelectStudent: (studentId: string) => void;
+  selectedDate: string;
+  onSelectDate: (date: string) => void;
+  tasks: StudyTask[];
+  submissions: Submission[];
+  onSubmitWork: (
+    submission: Omit<Submission, 'syncStatus'>,
+    media?: EncodedMedia | null,
+  ) => Promise<{ synced: boolean; error?: string }>;
+}
+
+const TYPE_OPTIONS: { id: SubmissionType; label: string; icon: React.ReactNode }[] = [
+  { id: 'mindmap', label: 'Sơ đồ nhánh', icon: <GitBranch className="h-4 w-4" /> },
+  { id: 'image', label: 'Hình ảnh', icon: <ImageIcon className="h-4 w-4" /> },
+  { id: 'audio', label: 'Âm thanh', icon: <FileAudio className="h-4 w-4" /> },
+  { id: 'video', label: 'Video', icon: <Video className="h-4 w-4" /> },
+];
+
+export const StudentView: React.FC<StudentViewProps> = ({
+  students,
+  selectedStudentId,
+  onSelectStudent,
+  selectedDate,
+  onSelectDate,
+  tasks,
+  submissions,
+  onSubmitWork,
+}) => {
+  const activeStudent = useMemo(
+    () => students.find((s) => s.id === selectedStudentId) || students[0],
+    [students, selectedStudentId],
+  );
+
+  const dayTasks = useMemo(
+    () => tasks.filter((t) => t.date === selectedDate),
+    [tasks, selectedDate],
+  );
+
+  const studentDaySubmissions = useMemo(() => {
+    const map = new Map<string, Submission>();
+    if (!activeStudent) return map;
+    for (const sub of submissions) {
+      if (sub.date === selectedDate && sub.studentId === activeStudent.id) {
+        map.set(sub.subject.toLowerCase(), sub);
+      }
+    }
+    return map;
+  }, [submissions, selectedDate, activeStudent]);
+
+  const completedCount = useMemo(() => {
+    let count = 0;
+    for (const t of dayTasks) {
+      if (studentDaySubmissions.has(t.subject.toLowerCase())) count++;
+    }
+    return count;
+  }, [dayTasks, studentDaySubmissions]);
+
+  const [openSuggestionTaskId, setOpenSuggestionTaskId] = useState<string | null>(null);
+  const [activeSubmitTask, setActiveSubmitTask] = useState<StudyTask | null>(null);
+
+  // Submission form state
+  const [subType, setSubType] = useState<SubmissionType>('mindmap');
+  const [branches, setBranches] = useState<MindmapBranch[]>([]);
+  const [keywords, setKeywords] = useState('');
+  const [imageMedia, setImageMedia] = useState<EncodedMedia | null>(null);
+  const [audioMedia, setAudioMedia] = useState<EncodedMedia | null>(null);
+  const [audioDuration, setAudioDuration] = useState(0);
+  const [videoMode, setVideoMode] = useState<'file' | 'link'>('file');
+  const [videoMedia, setVideoMedia] = useState<EncodedMedia | null>(null);
+  const [videoLink, setVideoLink] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
+  const [toastMsg, setToastMsg] = useState<string | null>(null);
+
+  const getEffectiveSuggestion = (task: StudyTask): MindmapBranch[] => {
+    if (task.suggestedMindmap && task.suggestedMindmap.length > 0) {
+      return task.suggestedMindmap;
+    }
+    return generateSuggestedMindmap(task.subject, task.lessonTitle, task.focusContent);
+  };
+
+  const openSubmitModal = (task: StudyTask, presetBranches?: MindmapBranch[]) => {
+    const existing = studentDaySubmissions.get(task.subject.toLowerCase());
+    setActiveSubmitTask(task);
+    setFormError(null);
+
+    if (presetBranches) {
+      setSubType('mindmap');
+      setBranches(presetBranches.map((b, i) => ({ ...b, id: `sb_${Date.now()}_${i}` })));
+      setKeywords(existing?.keywords || '');
+    } else if (existing) {
+      setSubType(existing.type);
+      setBranches(
+        existing.mindmapBranches.length > 0
+          ? existing.mindmapBranches
+          : [{ id: 'sb_1', title: '1. Ý chính', keywords: [] }],
+      );
+      setKeywords(existing.keywords || '');
+      setVideoLink(existing.videoLink || '');
+      setVideoMode(existing.videoLink ? 'link' : 'file');
+    } else {
+      setSubType('mindmap');
+      setBranches([
+        { id: 'sb_1', title: '1. Nhánh chính 1', keywords: [] },
+        { id: 'sb_2', title: '2. Nhánh chính 2', keywords: [] },
+      ]);
+      setKeywords('');
+      setVideoLink('');
+      setVideoMode('file');
+    }
+
+    setImageMedia(null);
+    setAudioMedia(null);
+    setAudioDuration(0);
+    setVideoMedia(null);
+  };
+
+  const handleImagePick = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    setFormError(null);
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (file.size > 25 * 1024 * 1024) {
+      setFormError('Ảnh quá lớn (trên 25MB). Vui lòng chọn ảnh nhẹ hơn.');
+      return;
+    }
+    const prepared = await prepareImageForUpload(file);
+    setImageMedia(prepared);
+  };
+
+  const handleVideoPick = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    setFormError(null);
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (file.size > 25 * 1024 * 1024) {
+      setFormError(
+        'Video vượt quá 25MB để tải trực tiếp lên Drive. Em hãy quay video ngắn hơn hoặc dán liên kết Google Drive / YouTube.',
+      );
+      return;
+    }
+    const prepared = await prepareFileForUpload(file, file.name);
+    setVideoMedia(prepared);
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeSubmitTask || !activeStudent) return;
+    setFormError(null);
+
+    let mediaToSend: EncodedMedia | null = null;
+    let cleanedBranches: MindmapBranch[] = [];
+
+    if (subType === 'mindmap') {
+      cleanedBranches = branches
+        .map((b) => ({
+          ...b,
+          title: b.title.trim(),
+          keywords: b.keywords.map((k) => k.trim()).filter(Boolean),
+        }))
+        .filter((b) => b.title || b.keywords.length > 0);
+
+      if (cleanedBranches.length === 0 && !keywords.trim()) {
+        setFormError('Em hãy nhập ít nhất 1 nhánh sơ đồ hoặc từ khóa trọng tâm trước khi nộp.');
+        return;
+      }
+    } else if (subType === 'image') {
+      if (!imageMedia) {
+        setFormError('Em hãy chọn hoặc chụp ảnh sơ đồ tư duy vẽ tay trước khi nộp.');
+        return;
+      }
+      if (!keywords.trim()) {
+        setFormError('Em hãy nhập ngắn gọn "Các ý / từ khóa chính" trong ảnh để giáo viên đối chiếu.');
+        return;
+      }
+      mediaToSend = imageMedia;
+    } else if (subType === 'audio') {
+      if (!audioMedia) {
+        setFormError('Em hãy ghi âm trực tiếp hoặc chọn tệp âm thanh trước khi nộp.');
+        return;
+      }
+      mediaToSend = audioMedia;
+    } else if (subType === 'video') {
+      if (videoMode === 'file') {
+        if (!videoMedia) {
+          setFormError('Em hãy chọn tệp video ngắn hoặc chuyển sang dán liên kết video.');
+          return;
+        }
+        mediaToSend = videoMedia;
+      } else {
+        if (!videoLink.trim()) {
+          setFormError('Em hãy dán đường dẫn video (Google Drive, YouTube...).');
+          return;
+        }
+      }
+    }
+
+    setSubmitting(true);
+    try {
+      const submissionId = `sub_${selectedDate}_${activeStudent.id}_${activeSubmitTask.taskId}_${Date.now().toString(36)}`;
+      const res = await onSubmitWork(
+        {
+          submissionId,
+          taskId: activeSubmitTask.taskId,
+          date: selectedDate,
+          subject: activeSubmitTask.subject,
+          studentId: activeStudent.id,
+          studentName: activeStudent.name,
+          type: subType,
+          mindmapBranches: cleanedBranches,
+          keywords: keywords.trim(),
+          fileName: mediaToSend?.fileName,
+          mimeType: mediaToSend?.mimeType,
+          videoLink: subType === 'video' && videoMode === 'link' ? videoLink.trim() : undefined,
+          mediaUrl: subType === 'video' && videoMode === 'link' ? videoLink.trim() : undefined,
+          durationSec: subType === 'audio' ? audioDuration : undefined,
+          submittedAt: new Date().toISOString(),
+        },
+        mediaToSend,
+      );
+
+      setActiveSubmitTask(null);
+      setToastMsg(
+        res.synced
+          ? `Đã nộp bài môn ${activeSubmitTask.subject} và lưu lên Google Sheets / Drive.`
+          : `Đã lưu bài môn ${activeSubmitTask.subject} trên máy và sẽ tự động đồng bộ khi kết nối ổn định.`,
+      );
+      window.setTimeout(() => setToastMsg(null), 6000);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const progressPct = dayTasks.length > 0 ? Math.round((completedCount / dayTasks.length) * 100) : 0;
+
+  return (
+    <div className="space-y-6">
+      {/* Student Identity & Date Controls */}
+      <section className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-6">
+        <div className="grid gap-4 md:grid-cols-12 md:items-end">
+          <div className="md:col-span-5">
+            <label
+              htmlFor="student-picker"
+              className="flex items-center gap-1.5 text-xs font-semibold text-slate-600"
+            >
+              <UserCheck className="h-3.5 w-3.5 text-blue-700" />
+              Học sinh thực hiện (Lớp 44 HS)
+            </label>
+            <select
+              id="student-picker"
+              value={activeStudent?.id || ''}
+              onChange={(e) => onSelectStudent(e.target.value)}
+              className="mt-1.5 min-h-[44px] w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm font-semibold text-slate-900 focus:border-blue-600 focus:outline-none"
+            >
+              {students.map((st) => (
+                <option key={st.id} value={st.id}>
+                  {String(st.stt).padStart(2, '0')}. {st.name}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="md:col-span-4">
+            <label
+              htmlFor="student-date"
+              className="flex items-center gap-1.5 text-xs font-semibold text-slate-600"
+            >
+              <Calendar className="h-3.5 w-3.5 text-blue-700" />
+              Ngày ôn bài
+            </label>
+            <input
+              id="student-date"
+              type="date"
+              value={selectedDate}
+              onChange={(e) => onSelectDate(e.target.value)}
+              className="mt-1.5 min-h-[44px] w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-sm font-semibold text-slate-900 focus:border-blue-600 focus:outline-none"
+            />
+          </div>
+
+          <div className="md:col-span-3">
+            <div className="rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5">
+              <div className="flex items-baseline justify-between gap-2">
+                <span className="text-xs font-medium text-slate-600">Tiến độ hôm nay</span>
+                <span className="font-mono text-sm font-bold text-blue-700 tabular-nums">
+                  {completedCount}/{dayTasks.length} môn
+                </span>
+              </div>
+              <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-slate-200">
+                <div
+                  className="h-full rounded-full bg-blue-700 transition-all duration-300"
+                  style={{ width: `${progressPct}%` }}
+                />
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-3 text-xs text-slate-500">
+          <span>
+            {formatDateVi(selectedDate)} · Đang chọn:{' '}
+            <strong className="text-slate-800">{activeStudent?.name}</strong>
+          </span>
+          <span className="tabular-nums">
+            {dayTasks.length > 0
+              ? `Đã nộp ${completedCount}/${dayTasks.length} môn (${progressPct}%)`
+              : 'Chưa có môn nào được giao trong ngày này'}
+          </span>
+        </div>
+      </section>
+
+      {toastMsg && (
+        <div className="flex items-center justify-between gap-3 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm font-medium text-emerald-900">
+          <span>{toastMsg}</span>
+          <button
+            type="button"
+            onClick={() => setToastMsg(null)}
+            className="text-emerald-700 hover:text-emerald-950"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+      )}
+
+      {/* Daily Tasks List */}
+      {dayTasks.length === 0 ? (
+        <div className="rounded-2xl border border-dashed border-slate-300 bg-white px-6 py-12 text-center">
+          <BookOpen className="mx-auto h-9 w-9 text-slate-400" />
+          <h3 className="mt-3 text-base font-bold text-slate-900">
+            Ngày {formatDateVi(selectedDate)} chưa có bài ôn
+          </h3>
+          <p className="mt-1 text-sm text-slate-500">
+            Em có thể đổi ngày khác hoặc đợi giáo viên chủ nhiệm thêm môn cần ôn và bấm Đồng bộ.
+          </p>
+        </div>
+      ) : (
+        <div className="space-y-4">
+          {dayTasks.map((task) => {
+            const sub = studentDaySubmissions.get(task.subject.toLowerCase());
+            const isSuggestionOpen = openSuggestionTaskId === task.taskId;
+            const suggestionBranches = getEffectiveSuggestion(task);
+            const isTeacherProvided = task.suggestedMindmap && task.suggestedMindmap.length > 0;
+
+            return (
+              <article
+                key={task.taskId}
+                className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-6 transition-colors"
+              >
+                <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
+                  <div className="min-w-0 flex-1 space-y-1.5">
+                    <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-slate-500">
+                      <span className="font-bold text-blue-700">{task.subject}</span>
+                      {task.deadline && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="inline-flex items-center gap-1 tabular-nums">
+                            <Clock className="h-3.5 w-3.5" /> Hạn {task.deadline}
+                          </span>
+                        </>
+                      )}
+                      <span aria-hidden="true">·</span>
+                      {sub ? (
+                        <span className="inline-flex items-center gap-1 font-semibold text-emerald-700">
+                          <CheckCircle2 className="h-3.5 w-3.5" />
+                          Đã nộp lúc {formatTimeShort(sub.submittedAt)}
+                          {sub.syncStatus === 'pending' ? ' (chờ đồng bộ)' : ''}
+                        </span>
+                      ) : (
+                        <span className="font-semibold text-amber-700">Chưa nộp bài</span>
+                      )}
+                    </div>
+
+                    <h3 className="text-lg font-bold text-slate-900">{task.lessonTitle}</h3>
+                    {task.focusContent && (
+                      <p className="text-sm leading-relaxed text-slate-600">{task.focusContent}</p>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 sm:shrink-0">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setOpenSuggestionTaskId(isSuggestionOpen ? null : task.taskId)
+                      }
+                      className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 transition-colors hover:bg-slate-50 whitespace-nowrap"
+                    >
+                      <Lightbulb className="h-4 w-4 text-amber-600" />
+                      Gợi ý sơ đồ tư duy ngắn gọn
+                      {isSuggestionOpen ? (
+                        <ChevronUp className="h-4 w-4 text-slate-400" />
+                      ) : (
+                        <ChevronDown className="h-4 w-4 text-slate-400" />
+                      )}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => openSubmitModal(task)}
+                      className={`inline-flex min-h-[44px] items-center gap-2 rounded-xl px-4 py-2 text-sm font-semibold transition-colors whitespace-nowrap ${
+                        sub
+                          ? 'border border-blue-200 bg-blue-50 text-blue-800 hover:bg-blue-100'
+                          : 'bg-blue-700 text-white hover:bg-blue-800'
+                      }`}
+                    >
+                      <Send className="h-4 w-4" />
+                      {sub ? 'Nộp lại / Cập nhật' : 'Nộp bài ôn'}
+                    </button>
+                  </div>
+                </div>
+
+                {/* Expandable Suggested Mindmap */}
+                {isSuggestionOpen && (
+                  <div className="mt-4 border-t border-slate-200 pt-4">
+                    <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <p className="text-sm font-bold text-slate-900">
+                          Gợi ý sơ đồ tư duy ngắn gọn — {task.subject}
+                        </p>
+                        <p className="text-xs text-slate-500">
+                          {isTeacherProvided
+                            ? 'Khung trọng tâm do giáo viên chủ nhiệm biên soạn'
+                            : 'Khung sơ đồ gợi ý chuẩn ý theo môn học & bài học'}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => openSubmitModal(task, suggestionBranches)}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-800 whitespace-nowrap"
+                      >
+                        <GitBranch className="h-3.5 w-3.5" />
+                        Áp dụng khung này để nộp
+                      </button>
+                    </div>
+                    <MindmapViewer
+                      centerTitle={`${task.subject}: ${task.lessonTitle}`}
+                      branches={suggestionBranches}
+                    />
+                  </div>
+                )}
+
+                {/* Existing Student Submission Preview */}
+                {sub && (
+                  <div className="mt-4 border-t border-slate-100 pt-4 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
+                      <span className="font-semibold text-slate-700">
+                        Bài em đã nộp (
+                        {sub.type === 'mindmap'
+                          ? 'Sơ đồ nhánh'
+                          : sub.type === 'image'
+                            ? 'Hình ảnh vẽ tay'
+                            : sub.type === 'audio'
+                              ? 'Tệp âm thanh'
+                              : 'Video'}
+                        )
+                      </span>
+                      {sub.keywords && (
+                        <span className="text-slate-600">
+                          <strong>Từ khóa chính:</strong> {sub.keywords}
+                        </span>
+                      )}
+                    </div>
+                    <MediaPreview submission={sub} />
+                    {sub.mindmapBranches.length > 0 && (
+                      <MindmapViewer
+                        centerTitle={`${task.subject} — ${activeStudent?.name}`}
+                        branches={sub.mindmapBranches}
+                        compact
+                      />
+                    )}
+                  </div>
+                )}
+              </article>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Submission Modal */}
+      {activeSubmitTask && (
+        <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-950/55 sm:p-4">
+          <div className="flex max-h-[94vh] w-full max-w-2xl flex-col overflow-hidden rounded-t-2xl sm:rounded-2xl border border-slate-200 bg-white shadow-2xl">
+            <div className="flex items-center justify-between border-b border-slate-200 px-5 py-4">
+              <div className="min-w-0">
+                <p className="text-xs font-semibold text-blue-700">
+                  {activeSubmitTask.subject} · {formatDateVi(selectedDate)}
+                </p>
+                <h2 className="truncate text-lg font-bold text-slate-900">
+                  Nộp bài: {activeSubmitTask.lessonTitle}
+                </h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => setActiveSubmitTask(null)}
+                aria-label="Đóng"
+                className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSubmit} className="flex-1 overflow-y-auto px-5 py-4 space-y-5">
+              {/* Format Selector */}
+              <div>
+                <p className="mb-2 text-xs font-semibold text-slate-600">Chọn hình thức nộp bài</p>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                  {TYPE_OPTIONS.map((opt) => {
+                    const active = subType === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => {
+                          setSubType(opt.id);
+                          setFormError(null);
+                        }}
+                        className={`inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl border px-3 py-2 text-xs sm:text-sm font-semibold transition-colors whitespace-nowrap ${
+                          active
+                            ? 'border-blue-700 bg-blue-700 text-white'
+                            : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100'
+                        }`}
+                      >
+                        {opt.icon}
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Tab 1: Direct Mindmap */}
+              {subType === 'mindmap' && (
+                <div className="space-y-4">
+                  <div className="flex items-center justify-between">
+                    <p className="text-sm font-semibold text-slate-900">
+                      Các nhánh sơ đồ tư duy ngắn gọn
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setBranches(
+                          getEffectiveSuggestion(activeSubmitTask).map((b, i) => ({
+                            ...b,
+                            id: `sb_${Date.now()}_${i}`,
+                          })),
+                        )
+                      }
+                      className="text-xs font-semibold text-blue-700 hover:underline"
+                    >
+                      Chèn khung gợi ý
+                    </button>
+                  </div>
+                  <MindmapEditor branches={branches} onChange={setBranches} />
+                </div>
+              )}
+
+              {/* Tab 2: Image Upload / Camera */}
+              {subType === 'image' && (
+                <div className="space-y-3">
+                  <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-4">
+                    <p className="text-sm font-semibold text-slate-900">
+                      Chụp hoặc chọn ảnh sơ đồ tư duy vẽ tay
+                    </p>
+                    <p className="mt-0.5 text-xs text-slate-500">
+                      Ảnh được tự động tối ưu dung lượng để gửi nhanh lên Google Drive của lớp.
+                    </p>
+                    <div className="mt-3 flex flex-wrap gap-2.5">
+                      <label className="inline-flex min-h-[44px] cursor-pointer items-center gap-2 rounded-xl bg-blue-700 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-800 whitespace-nowrap">
+                        <Camera className="h-4 w-4" />
+                        Chụp ảnh ngay
+                        <input
+                          type="file"
+                          accept="image/*"
+                          capture="environment"
+                          onChange={handleImagePick}
+                          className="sr-only"
+                        />
+                      </label>
+                      <label className="inline-flex min-h-[44px] cursor-pointer items-center gap-2 rounded-xl border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap">
+                        <Upload className="h-4 w-4" />
+                        Chọn ảnh từ thư viện
+                        <input
+                          type="file"
+                          accept="image/*"
+                          onChange={handleImagePick}
+                          className="sr-only"
+                        />
+                      </label>
+                    </div>
+                  </div>
+
+                  {imageMedia && (
+                    <div className="overflow-hidden rounded-xl border border-emerald-200 bg-white">
+                      <img
+                        src={imageMedia.dataUrl}
+                        alt="Xem trước ảnh sơ đồ tư duy"
+                        className="max-h-72 w-full object-contain bg-slate-50"
+                      />
+                      <div className="flex items-center justify-between border-t border-slate-100 px-3 py-2 text-xs text-slate-600">
+                        <span className="truncate">{imageMedia.fileName}</span>
+                        <button
+                          type="button"
+                          onClick={() => setImageMedia(null)}
+                          className="font-medium text-rose-600 hover:underline"
+                        >
+                          Xóa ảnh
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Tab 3: Audio */}
+              {subType === 'audio' && (
+                <AudioRecorder
+                  value={audioMedia}
+                  durationSec={audioDuration}
+                  onChange={(media, dur) => {
+                    setAudioMedia(media);
+                    setAudioDuration(dur);
+                  }}
+                />
+              )}
+
+              {/* Tab 4: Video */}
+              {subType === 'video' && (
+                <div className="space-y-3">
+                  <div className="flex items-center gap-2 rounded-xl border border-slate-200 bg-slate-100 p-1">
+                    <button
+                      type="button"
+                      onClick={() => setVideoMode('file')}
+                      className={`flex-1 rounded-lg py-2 text-xs font-semibold transition-colors ${
+                        videoMode === 'file' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
+                      }`}
+                    >
+                      Tải tệp video ngắn
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setVideoMode('link')}
+                      className={`flex-1 rounded-lg py-2 text-xs font-semibold transition-colors ${
+                        videoMode === 'link' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
+                      }`}
+                    >
+                      Dán liên kết video
+                    </button>
+                  </div>
+
+                  {videoMode === 'file' ? (
+                    <div className="space-y-3">
+                      <label className="flex min-h-[110px] cursor-pointer flex-col items-center justify-center rounded-xl border border-dashed border-slate-300 bg-slate-50 px-4 py-5 text-center transition-colors hover:border-blue-400 hover:bg-blue-50/40">
+                        <Video className="h-7 w-7 text-blue-700" />
+                        <span className="mt-2 text-sm font-semibold text-slate-800">
+                          Chọn hoặc quay video trình bày (tối đa 25MB)
+                        </span>
+                        <span className="mt-0.5 text-xs text-slate-500">MP4, MOV, WEBM</span>
+                        <input
+                          type="file"
+                          accept="video/*"
+                          onChange={handleVideoPick}
+                          className="sr-only"
+                        />
+                      </label>
+                      {videoMedia && (
+                        <div className="overflow-hidden rounded-xl border border-emerald-200 bg-black">
+                          <video controls src={videoMedia.dataUrl} className="max-h-64 w-full" />
+                          <div className="flex items-center justify-between bg-white px-3 py-2 text-xs text-slate-600">
+                            <span className="truncate">{videoMedia.fileName}</span>
+                            <button
+                              type="button"
+                              onClick={() => setVideoMedia(null)}
+                              className="font-medium text-rose-600 hover:underline"
+                            >
+                              Xóa video
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="space-y-2">
+                      <label className="flex items-center gap-1.5 text-xs font-semibold text-slate-700">
+                        <Link2 className="h-3.5 w-3.5 text-blue-700" />
+                        Đường dẫn video (Google Drive, YouTube, OneDrive...)
+                      </label>
+                      <input
+                        type="url"
+                        value={videoLink}
+                        onChange={(e) => setVideoLink(e.target.value)}
+                        placeholder="https://drive.google.com/file/d/... hoặc https://youtu.be/..."
+                        className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none"
+                      />
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Concise Keywords Input (mandatory for image, helpful for all types) */}
+              <div className="border-t border-slate-200 pt-4">
+                <label className="block text-sm font-semibold text-slate-900">
+                  Các ý / từ khóa chính {subType === 'image' ? <span className="text-rose-600">*</span> : '(khuyến khích nhập ngắn gọn)'}
+                </label>
+                <p className="mt-0.5 text-xs text-slate-500">
+                  Ghi nhanh 3–6 từ khóa cốt lõi (cách nhau bởi dấu phẩy) để giáo viên xem nhanh và đối chiếu.
+                </p>
+                <textarea
+                  rows={2}
+                  value={keywords}
+                  onChange={(e) => setKeywords(e.target.value)}
+                  placeholder="VD: Pha sáng ở tilacoit, quang phân li nước, ATP và NADPH, pha tối chu trình Calvin..."
+                  className="mt-1.5 w-full rounded-xl border border-slate-300 px-3.5 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none"
+                />
+              </div>
+
+              {formError && (
+                <div className="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs font-medium text-rose-700">
+                  {formError}
+                </div>
+              )}
+            </form>
+
+            <div className="flex items-center justify-end gap-2.5 border-t border-slate-200 bg-slate-50 px-5 py-3.5">
+              <button
+                type="button"
+                onClick={() => setActiveSubmitTask(null)}
+                className="min-h-[44px] rounded-xl border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
+              >
+                Hủy
+              </button>
+              <button
+                type="button"
+                disabled={submitting}
+                onClick={handleSubmit}
+                className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-blue-700 px-5 py-2 text-sm font-semibold text-white transition-colors hover:bg-blue-800 disabled:opacity-60"
+              >
+                <Send className="h-4 w-4" />
+                {submitting ? 'Đang gửi bài...' : 'Xác nhận nộp bài'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
