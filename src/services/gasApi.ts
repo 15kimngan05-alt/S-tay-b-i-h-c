@@ -168,6 +168,8 @@ function normalizeSubmissions(raw: unknown): Submission[] {
         mimeType: obj.mimeType ? String(obj.mimeType) : undefined,
         fileSize: Number.isFinite(parsedFileSize) && parsedFileSize > 0 ? parsedFileSize : undefined,
         fileHash: obj.fileHash ? String(obj.fileHash) : undefined,
+        mediaHash: obj.mediaHash ? String(obj.mediaHash) : undefined,
+        imageFingerprint: obj.imageFingerprint ? String(obj.imageFingerprint) : undefined,
         videoLink: obj.videoLink ? String(obj.videoLink) : undefined,
         durationSec: obj.durationSec ? Number(obj.durationSec) : undefined,
         submittedAt: String(obj.submittedAt || obj.createdAt || new Date().toISOString()),
@@ -309,6 +311,8 @@ export function deduplicateSubmissions(list: Submission[]): Submission[] {
       mimeType: primary.mimeType || secondary.mimeType,
       fileSize: primary.fileSize || secondary.fileSize,
       fileHash: primary.fileHash || secondary.fileHash,
+      mediaHash: primary.mediaHash || secondary.mediaHash,
+      imageFingerprint: primary.imageFingerprint || secondary.imageFingerprint,
       videoLink: primary.videoLink || secondary.videoLink,
       syncStatus:
         existing.syncStatus === 'synced' || item.syncStatus === 'synced' ? 'synced' : primary.syncStatus,
@@ -509,6 +513,8 @@ export async function submitWorkWithSync(
     localPreviewKey: localMediaKey,
     fileSize: media?.fileSize ?? submission.fileSize,
     fileHash: media?.fileHash ?? submission.fileHash,
+    mediaHash: media?.mediaHash ?? submission.mediaHash,
+    imageFingerprint: media?.imageFingerprint ?? submission.imageFingerprint,
     syncStatus: 'pending',
   };
 
@@ -536,6 +542,8 @@ export async function submitWorkWithSync(
     keywords: submission.keywords,
     fileSize: media?.fileSize ?? submission.fileSize ?? 0,
     fileHash: media?.fileHash ?? submission.fileHash ?? '',
+    mediaHash: media?.mediaHash ?? submission.mediaHash ?? '',
+    imageFingerprint: media?.imageFingerprint ?? submission.imageFingerprint ?? '',
     videoLink: submission.videoLink || '',
     durationSec: submission.durationSec || 0,
     submittedAt: submission.submittedAt,
@@ -669,6 +677,8 @@ export async function syncWithGoogleAppsScript(
           payloadToSend.fileName = media.fileName;
           payloadToSend.fileSize = media.fileSize;
           payloadToSend.fileHash = media.fileHash;
+          payloadToSend.mediaHash = media.mediaHash;
+          payloadToSend.imageFingerprint = media.imageFingerprint || '';
         }
       }
 

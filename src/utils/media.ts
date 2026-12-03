@@ -4,7 +4,9 @@ export interface EncodedMedia {
   mimeType: string;
   fileName: string;
   fileSize: number; // Byte size of original file (or blob)
-  fileHash: string; // SHA-256 (or FNV-1a fallback) hex fingerprint of file content
+  fileHash: string; // SHA-256 of original file bytes
+  mediaHash: string; // SHA-256 of uploaded base64 payload (identical even after renaming)
+  imageFingerprint?: string; // 256-bit normalized dHash hex for images (resilient to resize/light compression/rename)
 }
 
 export function blobToDataUrl(blob: Blob): Promise<string> {
@@ -41,6 +43,21 @@ function fnv1aHex(str: string): string {
   );
 }
 
+export async function computeTextSha256(text: string): Promise<string> {
+  try {
+    if (typeof crypto !== 'undefined' && crypto.subtle && typeof TextEncoder !== 'undefined') {
+      const bytes = new TextEncoder().encode(text);
+      const digest = await crypto.subtle.digest('SHA-256', bytes);
+      return Array.from(new Uint8Array(digest))
+        .map((b) => b.toString(16).padStart(2, '0'))
+        .join('');
+    }
+  } catch {
+    // Fallback below
+  }
+  return fnv1aHex(text);
+}
+
 export async function computeBlobHash(blob: Blob, fallbackText?: string): Promise<string> {
   try {
     if (typeof crypto !== 'undefined' && crypto.subtle && typeof blob.arrayBuffer === 'function') {
@@ -60,30 +77,87 @@ export async function computeBlobHash(blob: Blob, fallbackText?: string): Promis
 }
 
 /**
+ * Tạo mã nhận diện hình ảnh chuẩn hóa (256-bit perceptual dHash trên lưới 17x16 grayscale).
+ * Chuẩn hóa kích thước & độ sáng trung bình nên nhận diện chính xác ảnh giống nhau
+ * ngay cả khi đổi tên file, nén nhẹ hoặc thay đổi kích thước.
+ */
+function computeImageDHashFromElement(img: HTMLImageElement): string | undefined {
+  try {
+    const w = 17;
+    const h = 16;
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return undefined;
+
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, w, h);
+    ctx.drawImage(img, 0, 0, w, h);
+
+    const imgData = ctx.getImageData(0, 0, w, h).data;
+    const luma = new Float32Array(w * h);
+    let sum = 0;
+    for (let i = 0; i < w * h; i++) {
+      const idx = i * 4;
+      const y = 0.299 * imgData[idx] + 0.587 * imgData[idx + 1] + 0.114 * imgData[idx + 2];
+      luma[i] = y;
+      sum += y;
+    }
+
+    // Center brightness around mean to normalize overall exposure shifts
+    const mean = sum / (w * h);
+    let bits = '';
+    let hex = '';
+    for (let row = 0; row < h; row++) {
+      for (let col = 0; col < w - 1; col++) {
+        const left = luma[row * w + col] - mean;
+        const right = luma[row * w + col + 1] - mean;
+        bits += left > right ? '1' : '0';
+        if (bits.length === 4) {
+          hex += parseInt(bits, 2).toString(16);
+          bits = '';
+        }
+      }
+    }
+    return `dhash_${hex}`;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
  * Compresses image files gently on canvas (max dimension 1600px, JPEG 0.82)
  * so phone camera photos upload reliably to Google Apps Script / Drive,
- * while preserving the original fileSize and SHA-256 fileHash for duplicate detection.
+ * while computing fileHash (SHA-256 original), mediaHash (SHA-256 payload),
+ * and imageFingerprint (normalized perceptual dHash).
  */
 export async function prepareImageForUpload(file: File): Promise<EncodedMedia> {
   const originalSize = file.size;
   const originalHash = await computeBlobHash(file);
   const rawDataUrl = await blobToDataUrl(file);
 
-  if (file.size <= 450 * 1024 && file.type.startsWith('image/')) {
-    const { mimeType, base64 } = stripDataUrlPrefix(rawDataUrl);
-    return {
-      fileBase64: base64,
-      dataUrl: rawDataUrl,
-      mimeType,
-      fileName: file.name || `mindmap_${Date.now()}.jpg`,
-      fileSize: originalSize,
-      fileHash: originalHash,
-    };
-  }
-
   return new Promise((resolve) => {
     const img = new Image();
-    img.onload = () => {
+    img.onload = async () => {
+      const imageFingerprint = computeImageDHashFromElement(img);
+
+      if (file.size <= 450 * 1024 && file.type.startsWith('image/')) {
+        const { mimeType, base64 } = stripDataUrlPrefix(rawDataUrl);
+        const mediaHash = await computeTextSha256(base64);
+        resolve({
+          fileBase64: base64,
+          dataUrl: rawDataUrl,
+          mimeType,
+          fileName: file.name || `mindmap_${Date.now()}.jpg`,
+          fileSize: originalSize,
+          fileHash: originalHash,
+          mediaHash,
+          imageFingerprint,
+        });
+        return;
+      }
+
       const maxDim = 1600;
       let { width, height } = img;
       if (width > maxDim || height > maxDim) {
@@ -101,6 +175,7 @@ export async function prepareImageForUpload(file: File): Promise<EncodedMedia> {
       const ctx = canvas.getContext('2d');
       if (!ctx) {
         const { mimeType, base64 } = stripDataUrlPrefix(rawDataUrl);
+        const mediaHash = await computeTextSha256(base64);
         resolve({
           fileBase64: base64,
           dataUrl: rawDataUrl,
@@ -108,6 +183,8 @@ export async function prepareImageForUpload(file: File): Promise<EncodedMedia> {
           fileName: file.name || `mindmap_${Date.now()}.jpg`,
           fileSize: originalSize,
           fileHash: originalHash,
+          mediaHash,
+          imageFingerprint,
         });
         return;
       }
@@ -116,6 +193,7 @@ export async function prepareImageForUpload(file: File): Promise<EncodedMedia> {
       ctx.drawImage(img, 0, 0, width, height);
       const compressedDataUrl = canvas.toDataURL('image/jpeg', 0.82);
       const { mimeType, base64 } = stripDataUrlPrefix(compressedDataUrl);
+      const mediaHash = await computeTextSha256(base64);
       const baseName = (file.name || 'mindmap').replace(/\.[^.]+$/, '');
       resolve({
         fileBase64: base64,
@@ -124,10 +202,13 @@ export async function prepareImageForUpload(file: File): Promise<EncodedMedia> {
         fileName: `${baseName}.jpg`,
         fileSize: originalSize,
         fileHash: originalHash,
+        mediaHash,
+        imageFingerprint,
       });
     };
-    img.onerror = () => {
+    img.onerror = async () => {
       const { mimeType, base64 } = stripDataUrlPrefix(rawDataUrl);
+      const mediaHash = await computeTextSha256(base64);
       resolve({
         fileBase64: base64,
         dataUrl: rawDataUrl,
@@ -135,6 +216,7 @@ export async function prepareImageForUpload(file: File): Promise<EncodedMedia> {
         fileName: file.name || `mindmap_${Date.now()}.jpg`,
         fileSize: originalSize,
         fileHash: originalHash,
+        mediaHash,
       });
     };
     img.src = rawDataUrl;
@@ -145,6 +227,7 @@ export async function prepareFileForUpload(file: File | Blob, fallbackName: stri
   const dataUrl = await blobToDataUrl(file);
   const { mimeType, base64 } = stripDataUrlPrefix(dataUrl);
   const fileHash = await computeBlobHash(file, base64);
+  const mediaHash = await computeTextSha256(base64);
   const fileName = file instanceof File && file.name ? file.name : fallbackName;
   return {
     fileBase64: base64,
@@ -153,6 +236,7 @@ export async function prepareFileForUpload(file: File | Blob, fallbackName: stri
     fileName,
     fileSize: file.size,
     fileHash,
+    mediaHash,
   };
 }
 

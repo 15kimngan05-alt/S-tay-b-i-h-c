@@ -2,7 +2,9 @@ import {
   DuplicatePair,
   DuplicateReasonType,
   MindmapBranch,
+  MultiSubjectReuseGroup,
   SimilarityMatch,
+  StudyTask,
   Submission,
 } from '../types';
 
@@ -148,7 +150,6 @@ function diceWords(a: string[], b: string[]): number {
 function levenshteinSimilarity(a: string, b: string): number {
   if (!a || !b) return 0;
   if (a === b) return 1;
-  // Cap length to keep O(n*m) instantaneous on browser UI
   const s1 = a.slice(0, 320);
   const s2 = b.slice(0, 320);
   const m = s1.length;
@@ -187,20 +188,86 @@ function isGenericGeneratedFileName(name?: string): boolean {
   return /^(ghiam_|mindmap_|image_|photo_|video_|recording_)\d+/i.test(name.trim());
 }
 
-function compareAttachments(
-  a: Submission,
-  b: Submission,
-): { matched: boolean; score: number; detail: string } {
-  // 1. Exact SHA-256 / content fingerprint match
+const POPCOUNT_4BIT = [0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4];
+
+/**
+ * So sánh 2 imageFingerprint (dHash hex) bằng khoảng cách Hamming.
+ * Trả về % tương đồng (0..100).
+ */
+export function compareImageFingerprints(fpA?: string, fpB?: string): number {
+  if (!fpA || !fpB) return 0;
+  const hexA = fpA.replace(/^dhash_/, '');
+  const hexB = fpB.replace(/^dhash_/, '');
+  if (!hexA || hexA.length !== hexB.length) return 0;
+  if (hexA === hexB) return 100;
+
+  let diffBits = 0;
+  const totalBits = hexA.length * 4;
+  for (let i = 0; i < hexA.length; i++) {
+    const aVal = parseInt(hexA[i], 16);
+    const bVal = parseInt(hexB[i], 16);
+    if (Number.isNaN(aVal) || Number.isNaN(bVal)) return 0;
+    diffBits += POPCOUNT_4BIT[aVal ^ bVal];
+  }
+  return Math.round(((totalBits - diffBits) / totalBits) * 100);
+}
+
+interface AttachmentMatchInfo {
+  matched: boolean;
+  score: number;
+  detail: string;
+  isRenamed: boolean;
+}
+
+export function compareAttachments(a: Submission, b: Submission): AttachmentMatchInfo {
+  if (a.type === 'mindmap' || b.type === 'mindmap') {
+    return { matched: false, score: 0, detail: '', isRenamed: false };
+  }
+
+  const nameA = (a.fileName || '').trim().toLowerCase();
+  const nameB = (b.fileName || '').trim().toLowerCase();
+  const isRenamed = Boolean(nameA && nameB && nameA !== nameB);
+
+  // 1. Exact SHA-256 of encoded media payload (mediaHash)
+  if (a.mediaHash && b.mediaHash && a.mediaHash === b.mediaHash) {
+    return {
+      matched: true,
+      score: 100,
+      detail: isRenamed
+        ? `Trùng khớp 100% mã nội dung tệp dù khác tên ("${a.fileName}" ↔ "${b.fileName}")`
+        : `Trùng khớp 100% mã nội dung tệp (${a.fileName || a.type})`,
+      isRenamed,
+    };
+  }
+
+  // 2. Exact SHA-256 of original file bytes (fileHash)
   if (a.fileHash && b.fileHash && a.fileHash === b.fileHash) {
     return {
       matched: true,
       score: 100,
-      detail: `Trùng khớp mã nội dung tệp (${a.fileName || a.type})`,
+      detail: isRenamed
+        ? `Trùng khớp 100% mã băm tệp gốc dù khác tên ("${a.fileName}" ↔ "${b.fileName}")`
+        : `Trùng khớp 100% mã băm tệp gốc (${a.fileName || a.type})`,
+      isRenamed,
     };
   }
 
-  // 2. Identical pasted video/media link or Drive/YouTube ID
+  // 3. Normalized perceptual imageFingerprint (resilient to rename, resize, light re-compression)
+  if (a.imageFingerprint && b.imageFingerprint) {
+    const visualScore = compareImageFingerprints(a.imageFingerprint, b.imageFingerprint);
+    if (visualScore >= 92) {
+      return {
+        matched: true,
+        score: visualScore,
+        detail: isRenamed
+          ? `Ảnh trùng khớp cấu trúc hình ảnh (${visualScore}%) dù khác tên ("${a.fileName}" ↔ "${b.fileName}")`
+          : `Ảnh trùng khớp cấu trúc hình ảnh (${visualScore}%)`,
+        isRenamed,
+      };
+    }
+  }
+
+  // 4. Identical Drive/YouTube/video link
   const linkA = extractCanonicalLinkKey(a.videoLink || a.mediaUrl);
   const linkB = extractCanonicalLinkKey(b.videoLink || b.mediaUrl);
   if (linkA && linkB && linkA === linkB) {
@@ -208,53 +275,41 @@ function compareAttachments(
       matched: true,
       score: 100,
       detail: 'Nộp cùng một đường dẫn tệp/video giống hệt nhau',
+      isRenamed,
     };
   }
 
-  // 3. Same file size + file name (or same size > 1KB + same type/mimeType)
-  if (
-    a.type !== 'mindmap' &&
-    b.type !== 'mindmap' &&
-    a.fileSize &&
-    b.fileSize &&
-    a.fileSize > 0 &&
-    a.fileSize === b.fileSize
-  ) {
-    const nameA = (a.fileName || '').trim().toLowerCase();
-    const nameB = (b.fileName || '').trim().toLowerCase();
-    if (nameA && nameB && nameA === nameB && !isGenericGeneratedFileName(nameA)) {
+  // 5. Same fileSize (> 1KB) + same type/mimeType regardless of filename
+  if (a.fileSize && b.fileSize && a.fileSize > 1024 && a.fileSize === b.fileSize && a.type === b.type) {
+    if (!a.mimeType || !b.mimeType || a.mimeType === b.mimeType) {
       return {
         matched: true,
-        score: 100,
-        detail: `Cùng tên tệp "${a.fileName}" và dung lượng (${a.fileSize.toLocaleString('vi-VN')} bytes)`,
-      };
-    }
-    if (a.fileSize > 1024 && a.type === b.type && (!a.mimeType || !b.mimeType || a.mimeType === b.mimeType)) {
-      return {
-        matched: true,
-        score: 95,
-        detail: `Cùng dung lượng tệp chính xác (${a.fileSize.toLocaleString('vi-VN')} bytes)`,
+        score: 96,
+        detail: isRenamed
+          ? `Cùng dung lượng chính xác (${a.fileSize.toLocaleString('vi-VN')} bytes) nhưng khác tên ("${a.fileName}" ↔ "${b.fileName}")`
+          : `Cùng dung lượng chính xác (${a.fileSize.toLocaleString('vi-VN')} bytes)`,
+        isRenamed,
       };
     }
   }
 
-  // 4. Fallback when fileSize wasn't stored on legacy sheet row, but exact non-generic filename matches
+  // 6. Legacy fallback when no hashes/sizes were stored yet, exact non-generic filename match
   if (
-    a.type !== 'mindmap' &&
     a.type === b.type &&
-    a.fileName &&
-    b.fileName &&
-    !isGenericGeneratedFileName(a.fileName) &&
-    a.fileName.trim().toLowerCase() === b.fileName.trim().toLowerCase()
+    nameA &&
+    nameB &&
+    nameA === nameB &&
+    !isGenericGeneratedFileName(nameA)
   ) {
     return {
       matched: true,
       score: 90,
       detail: `Cùng tên tệp đính kèm "${a.fileName}"`,
+      isRenamed: false,
     };
   }
 
-  return { matched: false, score: 0, detail: '' };
+  return { matched: false, score: 0, detail: '', isRenamed: false };
 }
 
 function computeTextSimilarity(
@@ -265,7 +320,6 @@ function computeTextSimilarity(
     return { score: 0, sharedKeywords: [] };
   }
 
-  // Shared phrases & tokens for display
   let sharedPhrases: string[] = [];
   for (const [norm, display] of pa.phraseMap.entries()) {
     if (pb.phraseMap.has(norm)) {
@@ -286,7 +340,6 @@ function computeTextSimilarity(
     }
   }
 
-  // Exact match after Unicode NFC + lowercase + punctuation/whitespace normalization
   if (pa.normalizedFull === pb.normalizedFull) {
     return {
       score: 100,
@@ -315,113 +368,289 @@ function computeTextSimilarity(
   return { score, sharedKeywords: sharedPhrases.slice(0, 6) };
 }
 
-export interface SimilarityAnalysisResult {
+function compareOrderChronological(a: Submission, b: Submission): [Submission, Submission] {
+  if (a.date !== b.date) {
+    return a.date <= b.date ? [a, b] : [b, a];
+  }
+  const tA = new Date(a.submittedAt).getTime() || 0;
+  const tB = new Date(b.submittedAt).getTime() || 0;
+  return tA <= tB ? [a, b] : [b, a];
+}
+
+export interface GlobalDuplicateAnalysisResult {
   similarityMap: Record<string, SimilarityMatch[]>;
   duplicatePairs: DuplicatePair[];
+  multiSubjectReuseGroups: MultiSubjectReuseGroup[];
 }
 
 /**
- * So sánh tất cả các cặp bài nộp của các học sinh KHÁC NHAU trong cùng ngày & cùng môn học:
- * - Văn bản / ghi chú / sơ đồ nhánh (chuẩn hóa NFC, chữ thường, bỏ dấu câu & khoảng trắng thừa)
- * - Tệp đính kèm (ảnh, ghi âm, video) theo fileHash, fileSize, tên gốc hoặc liên kết giống hệt
+ * Phân tích đối chiếu trùng lặp XUYÊN SUỐT toàn bộ lịch sử bài nộp:
+ * - Bỏ qua tên file khi đối chiếu ảnh/tệp (dùng mediaHash, fileHash, imageFingerprint, fileSize, link)
+ * - Phát hiện trùng ảnh/tệp khác tên file, khác môn, khác ngày
+ * - Phát hiện quy tắc: "1 HS dùng chung 1 ảnh cho nhiều môn trong ngày"
+ * - Đối chiếu nội dung văn bản đã chuẩn hóa Unicode NFC (cùng ngày/cùng môn và sao chép chéo >= 85%)
  */
-export function computeSimilarityAnalysis(
-  submissionsForDateAndSubject: Submission[],
-): SimilarityAnalysisResult {
+export function computeGlobalDuplicateAnalysis(
+  allSubmissions: Submission[],
+  allTasks: StudyTask[] = [],
+): GlobalDuplicateAnalysisResult {
   const similarityMap: Record<string, SimilarityMatch[]> = {};
   const duplicatePairs: DuplicatePair[] = [];
+  const multiSubjectReuseGroups: MultiSubjectReuseGroup[] = [];
   const profiles = new Map<string, TextProfile>();
 
-  for (const sub of submissionsForDateAndSubject) {
+  // Keep latest submission per (studentId, date, subject) to avoid stale duplicates from same slot
+  const latestBySlot = new Map<string, Submission>();
+  const sorted = [...allSubmissions].sort(
+    (a, b) => new Date(b.submittedAt).getTime() - new Date(a.submittedAt).getTime(),
+  );
+  for (const sub of sorted) {
+    const slotKey = `${sub.studentId}__${sub.date}__${sub.subject.trim().toLowerCase()}`;
+    if (!latestBySlot.has(slotKey)) {
+      latestBySlot.set(slotKey, sub);
+    }
+  }
+  const activeSubs = Array.from(latestBySlot.values());
+
+  for (const sub of activeSubs) {
     profiles.set(sub.submissionId, buildTextProfile(sub));
     similarityMap[sub.submissionId] = [];
   }
 
-  for (let i = 0; i < submissionsForDateAndSubject.length; i++) {
-    for (let j = i + 1; j < submissionsForDateAndSubject.length; j++) {
-      const a = submissionsForDateAndSubject[i];
-      const b = submissionsForDateAndSubject[j];
+  // 1. Detect "1 HS dùng chung 1 ảnh/tệp cho nhiều môn trong ngày"
+  const byStudentDay = new Map<string, Submission[]>();
+  for (const sub of activeSubs) {
+    if (sub.type === 'mindmap') continue;
+    const key = `${sub.studentId}__${sub.date}`;
+    const arr = byStudentDay.get(key) || [];
+    arr.push(sub);
+    byStudentDay.set(key, arr);
+  }
 
-      // Không so sánh bài của chính học sinh đó với chính mình
-      if (a.studentId === b.studentId) continue;
+  for (const [, subs] of byStudentDay.entries()) {
+    if (subs.length < 2) continue;
 
-      const pa = profiles.get(a.submissionId)!;
-      const pb = profiles.get(b.submissionId)!;
+    // Union-Find over attachments of the same student on the same day
+    const parent = subs.map((_, idx) => idx);
+    const find = (x: number): number => (parent[x] === x ? x : (parent[x] = find(parent[x])));
+    const union = (x: number, y: number) => {
+      const rx = find(x);
+      const ry = find(y);
+      if (rx !== ry) parent[ry] = rx;
+    };
 
-      const textRes = computeTextSimilarity(pa, pb);
-      const fileRes = compareAttachments(a, b);
-
-      let finalScore = textRes.score;
-      let reasonType: DuplicateReasonType = 'similar';
-      let reasonLabel = 'Tương đồng ý';
-      let level: 'high' | 'medium' = 'medium';
-      let fileMatchDetail: string | undefined;
-
-      if (fileRes.matched && fileRes.score >= textRes.score) {
-        finalScore = fileRes.score;
-        reasonType = 'file';
-        reasonLabel = 'Trùng lặp tệp đính kèm';
-        level = 'high';
-        fileMatchDetail = fileRes.detail;
-      } else if (textRes.score >= 85) {
-        finalScore = textRes.score;
-        reasonType = 'content';
-        reasonLabel = 'Trùng lặp nội dung';
-        level = 'high';
-        if (fileRes.matched) {
-          fileMatchDetail = fileRes.detail;
+    const edgeDetails = new Map<string, AttachmentMatchInfo>();
+    for (let i = 0; i < subs.length; i++) {
+      for (let j = i + 1; j < subs.length; j++) {
+        if (subs[i].subject.toLowerCase() === subs[j].subject.toLowerCase()) continue;
+        const att = compareAttachments(subs[i], subs[j]);
+        if (att.matched) {
+          union(i, j);
+          edgeDetails.set(`${i}_${j}`, att);
         }
-      } else if (fileRes.matched) {
-        finalScore = fileRes.score;
-        reasonType = 'file';
-        reasonLabel = 'Trùng lặp tệp đính kèm';
-        level = 'high';
-        fileMatchDetail = fileRes.detail;
-      } else if (textRes.score >= 50) {
-        finalScore = textRes.score;
-        reasonType = 'similar';
-        reasonLabel = 'Tương đồng ý';
-        level = 'medium';
-      } else {
-        continue;
+      }
+    }
+
+    const clusters = new Map<number, number[]>();
+    for (let i = 0; i < subs.length; i++) {
+      const root = find(i);
+      const arr = clusters.get(root) || [];
+      arr.push(i);
+      clusters.set(root, arr);
+    }
+
+    for (const [, idxs] of clusters.entries()) {
+      if (idxs.length < 2) continue;
+      const groupSubs = idxs.map((idx) => subs[idx]);
+      const distinctSubjects = new Set(groupSubs.map((s) => s.subject.toLowerCase()));
+      if (distinctSubjects.size < 2) continue;
+
+      const date = groupSubs[0].date;
+      const dayTasksCount = Math.max(
+        groupSubs.length,
+        allTasks.filter((t) => t.date === date).length,
+      );
+
+      let maxScore = 95;
+      let sampleDetail = 'Cùng mã nhận diện ảnh/tệp trên nhiều môn học';
+      let hasRenamedFiles = false;
+      const fileNames = new Set(groupSubs.map((s) => (s.fileName || '').trim().toLowerCase()).filter(Boolean));
+      if (fileNames.size > 1) hasRenamedFiles = true;
+
+      for (let p = 0; p < idxs.length; p++) {
+        for (let q = p + 1; q < idxs.length; q++) {
+          const info = edgeDetails.get(`${idxs[p]}_${idxs[q]}`) || edgeDetails.get(`${idxs[q]}_${idxs[p]}`);
+          if (info) {
+            maxScore = Math.max(maxScore, info.score);
+            sampleDetail = info.detail;
+            if (info.isRenamed) hasRenamedFiles = true;
+          }
+        }
       }
 
-      similarityMap[a.submissionId].push({
-        otherSubmissionId: b.submissionId,
-        otherStudentId: b.studentId,
-        otherStudentName: b.studentName,
+      const hasImage = groupSubs.some((s) => s.type === 'image');
+      const reasonLabel = hasImage
+        ? '1 HS dùng chung 1 ảnh cho nhiều môn trong ngày'
+        : '1 HS dùng chung 1 tệp cho nhiều môn trong ngày';
+
+      multiSubjectReuseGroups.push({
+        groupId: `multi_${groupSubs[0].studentId}_${date}_${groupSubs.map((s) => s.submissionId).join('_')}`,
+        date,
+        studentId: groupSubs[0].studentId,
+        studentName: groupSubs[0].studentName,
+        submissions: groupSubs,
+        matchedSubjectCount: distinctSubjects.size,
+        totalDayTaskCount: dayTasksCount,
+        score: maxScore,
+        reasonLabel,
+        fileMatchDetail: sampleDetail,
+        hasRenamedFiles,
+      });
+    }
+  }
+
+  // 2. Pairwise cross-history comparison (across different students, subjects, and dates)
+  for (let i = 0; i < activeSubs.length; i++) {
+    for (let j = i + 1; j < activeSubs.length; j++) {
+      const rawA = activeSubs[i];
+      const rawB = activeSubs[j];
+      const [subA, subB] = compareOrderChronological(rawA, rawB);
+
+      const sameStudent = subA.studentId === subB.studentId;
+      const sameDate = subA.date === subB.date;
+      const sameSubject = subA.subject.trim().toLowerCase() === subB.subject.trim().toLowerCase();
+
+      // Never compare identical slot
+      if (sameStudent && sameDate && sameSubject) continue;
+
+      const pa = profiles.get(subA.submissionId)!;
+      const pb = profiles.get(subB.submissionId)!;
+
+      const fileRes = compareAttachments(subA, subB);
+      const textRes = computeTextSimilarity(pa, pb);
+
+      const isCrossDate = !sameDate;
+      const isCrossSubject = !sameSubject;
+      const isRenamedFile = fileRes.matched && fileRes.isRenamed;
+
+      let finalScore = 0;
+      let reasonType: DuplicateReasonType = 'similar';
+      let reasonLabel = '';
+      let level: 'high' | 'medium' = 'medium';
+      const tags: string[] = [];
+      let fileMatchDetail: string | undefined;
+
+      if (fileRes.matched) {
+        finalScore = fileRes.score;
+        level = 'high';
+        fileMatchDetail = fileRes.detail;
+
+        if (sameStudent && sameDate && isCrossSubject) {
+          reasonType = 'same_student_multi_subject';
+          reasonLabel = '1 HS dùng chung 1 ảnh cho nhiều môn trong ngày';
+          tags.push(reasonLabel, 'Trùng ảnh/tệp khác môn');
+          if (isRenamedFile) tags.push('Trùng ảnh/tệp khác tên file');
+        } else if (isCrossDate) {
+          reasonType = 'file_cross_date';
+          reasonLabel = 'Trùng ảnh/tệp khác ngày';
+          tags.push('Trùng ảnh/tệp khác ngày');
+          if (isCrossSubject) tags.push('Trùng ảnh/tệp khác môn');
+          if (isRenamedFile) tags.push('Trùng ảnh/tệp khác tên file');
+        } else if (isCrossSubject) {
+          reasonType = 'file_cross_subject';
+          reasonLabel = 'Trùng ảnh/tệp khác môn';
+          tags.push('Trùng ảnh/tệp khác môn');
+          if (isRenamedFile) tags.push('Trùng ảnh/tệp khác tên file');
+        } else if (isRenamedFile) {
+          reasonType = 'file_renamed';
+          reasonLabel = 'Trùng ảnh/tệp khác tên file';
+          tags.push('Trùng ảnh/tệp khác tên file');
+        } else {
+          reasonType = 'file';
+          reasonLabel = 'Trùng lặp tệp đính kèm';
+          tags.push('Trùng lặp tệp đính kèm');
+        }
+      } else {
+        // Text / mindmap comparison
+        const enoughTextForCrossCheck =
+          pa.normalizedFull.length >= 16 && pb.normalizedFull.length >= 16;
+
+        if (sameDate && sameSubject && !sameStudent) {
+          if (textRes.score >= 85) {
+            finalScore = textRes.score;
+            reasonType = 'content';
+            reasonLabel = 'Trùng lặp nội dung';
+            level = 'high';
+            tags.push('Trùng lặp nội dung');
+          } else if (textRes.score >= 50) {
+            finalScore = textRes.score;
+            reasonType = 'similar';
+            reasonLabel = 'Tương đồng ý';
+            level = 'medium';
+            tags.push('Tương đồng ý');
+          } else {
+            continue;
+          }
+        } else if (enoughTextForCrossCheck && textRes.score >= 85) {
+          // Cross-date or cross-subject verbatim/near-verbatim copy
+          finalScore = textRes.score;
+          reasonType = 'content';
+          reasonLabel = 'Trùng lặp nội dung';
+          level = 'high';
+          tags.push('Trùng lặp nội dung');
+          if (isCrossDate) tags.push('Khác ngày');
+          if (isCrossSubject) tags.push('Khác môn');
+        } else {
+          continue;
+        }
+      }
+
+      similarityMap[subA.submissionId].push({
+        otherSubmissionId: subB.submissionId,
+        otherStudentId: subB.studentId,
+        otherStudentName: subB.studentName,
+        otherDate: subB.date,
+        otherSubject: subB.subject,
         score: finalScore,
         level,
         reasonType,
         reasonLabel,
+        tags,
         sharedKeywords: textRes.sharedKeywords,
         fileMatchDetail,
       });
 
-      similarityMap[b.submissionId].push({
-        otherSubmissionId: a.submissionId,
-        otherStudentId: a.studentId,
-        otherStudentName: a.studentName,
+      similarityMap[subB.submissionId].push({
+        otherSubmissionId: subA.submissionId,
+        otherStudentId: subA.studentId,
+        otherStudentName: subA.studentName,
+        otherDate: subA.date,
+        otherSubject: subA.subject,
         score: finalScore,
         level,
         reasonType,
         reasonLabel,
+        tags,
         sharedKeywords: textRes.sharedKeywords,
         fileMatchDetail,
       });
 
       duplicatePairs.push({
-        pairId: `${a.submissionId}__${b.submissionId}`,
-        date: a.date,
-        subject: a.subject,
-        subA: a,
-        subB: b,
+        pairId: `${subA.submissionId}__${subB.submissionId}`,
+        date: subB.date,
+        subject: subB.subject,
+        subA,
+        subB,
         score: finalScore,
         level,
         reasonType,
         reasonLabel,
+        tags,
         sharedKeywords: textRes.sharedKeywords,
         fileMatchDetail,
+        isCrossDate,
+        isCrossSubject,
+        isRenamedFile,
       });
     }
   }
@@ -429,15 +658,16 @@ export function computeSimilarityAnalysis(
   for (const key of Object.keys(similarityMap)) {
     similarityMap[key].sort((x, y) => y.score - x.score);
   }
-  duplicatePairs.sort((x, y) => y.score - x.score);
+  duplicatePairs.sort((x, y) => {
+    if (y.score !== x.score) return y.score - x.score;
+    return y.date.localeCompare(x.date);
+  });
+  multiSubjectReuseGroups.sort((x, y) => {
+    if (y.date !== x.date) return y.date.localeCompare(x.date);
+    return y.matchedSubjectCount - x.matchedSubjectCount;
+  });
 
-  return { similarityMap, duplicatePairs };
-}
-
-export function computeSimilarityMap(
-  submissionsForDateAndSubject: Submission[],
-): Record<string, SimilarityMatch[]> {
-  return computeSimilarityAnalysis(submissionsForDateAndSubject).similarityMap;
+  return { similarityMap, duplicatePairs, multiSubjectReuseGroups };
 }
 
 export function flattenMindmapToText(branches: MindmapBranch[]): string {

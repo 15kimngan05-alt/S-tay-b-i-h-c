@@ -41,7 +41,9 @@ export interface Submission {
   fileName?: string;
   mimeType?: string;
   fileSize?: number; // Exact file size in bytes for duplicate attachment detection
-  fileHash?: string; // SHA-256 / content fingerprint for duplicate attachment detection
+  fileHash?: string; // SHA-256 of original file bytes
+  mediaHash?: string; // SHA-256 of encoded/uploaded media payload
+  imageFingerprint?: string; // Normalized visual dHash fingerprint (survives rename / light re-compression)
   videoLink?: string;
   durationSec?: number;
   submittedAt: string;
@@ -49,16 +51,26 @@ export interface Submission {
   syncError?: string;
 }
 
-export type DuplicateReasonType = 'content' | 'file' | 'similar';
+export type DuplicateReasonType =
+  | 'content'
+  | 'file'
+  | 'file_renamed'
+  | 'file_cross_subject'
+  | 'file_cross_date'
+  | 'same_student_multi_subject'
+  | 'similar';
 
 export interface SimilarityMatch {
   otherSubmissionId: string;
   otherStudentId: string;
   otherStudentName: string;
+  otherDate: string;
+  otherSubject: string;
   score: number; // 0..100
   level: 'high' | 'medium';
   reasonType: DuplicateReasonType;
-  reasonLabel: string; // "Trùng lặp nội dung" | "Trùng lặp tệp đính kèm" | "Tương đồng ý"
+  reasonLabel: string;
+  tags: string[];
   sharedKeywords: string[];
   fileMatchDetail?: string;
 }
@@ -67,14 +79,32 @@ export interface DuplicatePair {
   pairId: string;
   date: string;
   subject: string;
-  subA: Submission;
-  subB: Submission;
+  subA: Submission; // Earlier submission when cross-date
+  subB: Submission; // Later submission when cross-date
   score: number;
   level: 'high' | 'medium';
   reasonType: DuplicateReasonType;
   reasonLabel: string;
+  tags: string[];
   sharedKeywords: string[];
   fileMatchDetail?: string;
+  isCrossDate: boolean;
+  isCrossSubject: boolean;
+  isRenamedFile: boolean;
+}
+
+export interface MultiSubjectReuseGroup {
+  groupId: string;
+  date: string;
+  studentId: string;
+  studentName: string;
+  submissions: Submission[]; // 2+ submissions on same day by same student sharing same media
+  matchedSubjectCount: number;
+  totalDayTaskCount: number;
+  score: number;
+  reasonLabel: string; // "1 HS dùng chung 1 ảnh cho nhiều môn trong ngày"
+  fileMatchDetail: string;
+  hasRenamedFiles: boolean;
 }
 
 export type PendingActionType = 'saveStudents' | 'saveTask' | 'deleteTask' | 'submitWork';

@@ -1,13 +1,14 @@
 import React from 'react';
 import { AlertTriangle, FileText, Paperclip, X } from 'lucide-react';
-import { DuplicatePair, Submission } from '../types';
+import { DuplicatePair, MultiSubjectReuseGroup, Submission } from '../types';
 import { formatBytes } from '../utils/media';
 import { formatDateVi, formatTimeShort } from '../utils/vietnamese';
 import { MediaPreview } from './MediaPreview';
 import { MindmapViewer } from './MindmapViewer';
 
 interface CompareSubmissionsModalProps {
-  pair: DuplicatePair;
+  pair?: DuplicatePair | null;
+  multiGroup?: MultiSubjectReuseGroup | null;
   lessonTitle?: string;
   onClose: () => void;
 }
@@ -29,10 +30,13 @@ const SubmissionColumn: React.FC<{
   return (
     <div className="flex flex-col rounded-2xl border border-slate-200 bg-slate-50/50 p-4 space-y-3.5">
       <div className="border-b border-slate-200 pb-3">
-        <p className="text-xs font-semibold text-slate-500">{label}</p>
-        <h3 className="mt-0.5 text-base font-bold text-slate-900">{sub.studentName}</h3>
+        <div className="flex flex-wrap items-center justify-between gap-1 text-xs font-semibold text-blue-700">
+          <span>{label}</span>
+          <span className="tabular-nums text-slate-500">{formatDateVi(sub.date)}</span>
+        </div>
+        <h3 className="mt-1 text-base font-bold text-slate-900">{sub.studentName}</h3>
         <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-600 tabular-nums">
-          <span>{sub.studentId}</span>
+          <span className="font-semibold text-slate-800">{sub.subject}</span>
           <span aria-hidden="true">·</span>
           <span>{typeLabel}</span>
           <span aria-hidden="true">·</span>
@@ -41,16 +45,23 @@ const SubmissionColumn: React.FC<{
       </div>
 
       {/* Attachment metadata */}
-      {(sub.fileName || sub.fileSize || sub.videoLink) && (
+      {(sub.fileName || sub.fileSize || sub.videoLink || sub.mediaHash || sub.imageFingerprint) && (
         <div className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs text-slate-700 space-y-1">
           <div className="flex items-center gap-1.5 font-semibold text-slate-800">
-            <Paperclip className="h-3.5 w-3.5 text-slate-500" />
-            <span className="truncate">{sub.fileName || sub.videoLink}</span>
+            <Paperclip className="h-3.5 w-3.5 text-slate-500 shrink-0" />
+            <span className="truncate">{sub.fileName || sub.videoLink || 'Tệp đính kèm'}</span>
           </div>
-          <div className="flex flex-wrap gap-x-3 text-[11px] text-slate-500 tabular-nums">
+          <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-[11px] text-slate-500 tabular-nums">
             {sub.fileSize ? <span>Dung lượng: {formatBytes(sub.fileSize)}</span> : null}
-            {sub.fileHash ? (
-              <span className="font-mono">Mã băm: {sub.fileHash.slice(0, 12)}…</span>
+            {(sub.mediaHash || sub.fileHash) ? (
+              <span className="font-mono">
+                Mã tệp: {(sub.mediaHash || sub.fileHash || '').slice(0, 12)}…
+              </span>
+            ) : null}
+            {sub.imageFingerprint ? (
+              <span className="font-mono">
+                Ảnh: {sub.imageFingerprint.replace(/^dhash_/, '').slice(0, 12)}…
+              </span>
             ) : null}
           </div>
         </div>
@@ -88,9 +99,43 @@ const SubmissionColumn: React.FC<{
 
 export const CompareSubmissionsModal: React.FC<CompareSubmissionsModalProps> = ({
   pair,
+  multiGroup,
   lessonTitle,
   onClose,
 }) => {
+  if (!pair && !multiGroup) return null;
+
+  const isMulti = Boolean(multiGroup);
+  const titleText = multiGroup
+    ? `${multiGroup.studentName} — Dùng chung tệp cho ${multiGroup.matchedSubjectCount}/${multiGroup.totalDayTaskCount} môn`
+    : pair
+      ? `Đối chiếu song song: ${pair.subA.studentName} (${pair.subA.subject}) ↔ ${pair.subB.studentName} (${pair.subB.subject})`
+      : '';
+
+  const kickerText = multiGroup
+    ? `Ngày ${formatDateVi(multiGroup.date)} · ${multiGroup.submissions.map((s) => s.subject).join(', ')}`
+    : pair
+      ? `${pair.isCrossDate ? `${formatDateVi(pair.subA.date)} ↔ ${formatDateVi(pair.subB.date)}` : formatDateVi(pair.date)}${lessonTitle ? ` · ${lessonTitle}` : ''}`
+      : '';
+
+  const columns: { sub: Submission; label: string }[] = multiGroup
+    ? multiGroup.submissions.map((sub, idx) => ({
+        sub,
+        label: `Môn ${idx + 1}: ${sub.subject}`,
+      }))
+    : pair
+      ? [
+          {
+            sub: pair.subA,
+            label: pair.isCrossDate ? 'Bài nộp trước đó' : 'Bài nộp 1',
+          },
+          {
+            sub: pair.subB,
+            label: pair.isCrossDate ? 'Bài nộp sau / gần đây' : 'Bài nộp 2',
+          },
+        ]
+      : [];
+
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-3 sm:p-5"
@@ -104,13 +149,8 @@ export const CompareSubmissionsModal: React.FC<CompareSubmissionsModalProps> = (
       >
         <div className="flex items-center justify-between border-b border-slate-200 px-5 py-4">
           <div className="min-w-0">
-            <p className="text-xs font-semibold text-blue-700">
-              {pair.subject} · {formatDateVi(pair.date)}
-              {lessonTitle ? ` · ${lessonTitle}` : ''}
-            </p>
-            <h2 className="truncate text-lg font-bold text-slate-900">
-              Đối chiếu song song: {pair.subA.studentName} ↔ {pair.subB.studentName}
-            </h2>
+            <p className="text-xs font-semibold text-blue-700">{kickerText}</p>
+            <h2 className="truncate text-base sm:text-lg font-bold text-slate-900">{titleText}</h2>
           </div>
           <button
             type="button"
@@ -126,7 +166,7 @@ export const CompareSubmissionsModal: React.FC<CompareSubmissionsModalProps> = (
           {/* Summary Flag Banner */}
           <div
             className={`rounded-xl border p-3.5 ${
-              pair.level === 'high'
+              isMulti || pair?.level === 'high'
                 ? 'border-rose-200 bg-rose-50 text-rose-950'
                 : 'border-amber-200 bg-amber-50 text-amber-950'
             }`}
@@ -135,36 +175,53 @@ export const CompareSubmissionsModal: React.FC<CompareSubmissionsModalProps> = (
               <div className="flex items-center gap-2 text-sm font-bold">
                 <AlertTriangle
                   className={`h-4 w-4 shrink-0 ${
-                    pair.level === 'high' ? 'text-rose-600' : 'text-amber-600'
+                    isMulti || pair?.level === 'high' ? 'text-rose-600' : 'text-amber-600'
                   }`}
                 />
                 <span>
-                  {pair.reasonLabel} — Mức độ trùng lặp {pair.score}%
+                  {multiGroup
+                    ? `${multiGroup.reasonLabel} (${multiGroup.matchedSubjectCount}/${multiGroup.totalDayTaskCount} môn) — Khớp ${multiGroup.score}%`
+                    : pair
+                      ? `${pair.tags.join(' · ')} — Mức độ trùng lặp ${pair.score}%`
+                      : ''}
                 </span>
               </div>
             </div>
-            {pair.fileMatchDetail && (
-              <p className="mt-1 text-xs font-medium">{pair.fileMatchDetail}</p>
+
+            {pair?.isCrossDate && (
+              <p className="mt-1.5 text-xs font-medium text-rose-900">
+                <strong>Bài nộp trước đó:</strong> Ngày {formatDateVi(pair.subA.date)} · Môn{' '}
+                {pair.subA.subject} · Học sinh {pair.subA.studentName}
+              </p>
             )}
-            {pair.sharedKeywords.length > 0 && (
+
+            {(multiGroup?.fileMatchDetail || pair?.fileMatchDetail) && (
+              <p className="mt-1 text-xs font-medium">
+                {multiGroup?.fileMatchDetail || pair?.fileMatchDetail}
+              </p>
+            )}
+
+            {pair && pair.sharedKeywords.length > 0 && (
               <p className="mt-1 text-xs">
                 <strong>Từ khóa / cụm ý trùng:</strong> {pair.sharedKeywords.join(', ')}
               </p>
             )}
           </div>
 
-          {/* 2-Column Side-by-Side Comparison */}
-          <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-            <SubmissionColumn
-              sub={pair.subA}
-              label="Học sinh 1"
-              highlightKeywords={pair.sharedKeywords}
-            />
-            <SubmissionColumn
-              sub={pair.subB}
-              label="Học sinh 2"
-              highlightKeywords={pair.sharedKeywords}
-            />
+          {/* Side-by-Side Columns */}
+          <div
+            className={`grid grid-cols-1 gap-4 ${
+              columns.length >= 3 ? 'md:grid-cols-2 lg:grid-cols-3' : 'md:grid-cols-2'
+            }`}
+          >
+            {columns.map((col) => (
+              <SubmissionColumn
+                key={col.sub.submissionId}
+                sub={col.sub}
+                label={col.label}
+                highlightKeywords={pair?.sharedKeywords || []}
+              />
+            ))}
           </div>
         </div>
 

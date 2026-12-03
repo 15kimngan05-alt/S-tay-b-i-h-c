@@ -293,7 +293,7 @@ function saveSubmission_(body) {
   var headers = [
     'submissionId', 'taskId', 'date', 'subject', 'studentId', 'studentName',
     'type', 'mindmapBranches', 'keywords', 'mediaUrl', 'fileName', 'mimeType',
-    'fileSize', 'fileHash', 'videoLink', 'durationSec', 'submittedAt',
+    'fileSize', 'fileHash', 'mediaHash', 'imageFingerprint', 'videoLink', 'durationSec', 'submittedAt',
   ];
   var sheet = getOrCreateSheet_(SHEET_SUBMISSIONS, headers);
   var colHeaders = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0];
@@ -328,6 +328,8 @@ function saveSubmission_(body) {
     mimeType: String(body.mimeType || ''),
     fileSize: Number(body.fileSize || 0),
     fileHash: String(body.fileHash || ''),
+    mediaHash: String(body.mediaHash || ''),
+    imageFingerprint: String(body.imageFingerprint || ''),
     videoLink: String(body.videoLink || ''),
     durationSec: Number(body.durationSec || 0),
     submittedAt: String(body.submittedAt || new Date().toISOString()),
@@ -354,7 +356,7 @@ function readSubmissions_() {
   var headers = [
     'submissionId', 'taskId', 'date', 'subject', 'studentId', 'studentName',
     'type', 'mindmapBranches', 'keywords', 'mediaUrl', 'fileName', 'mimeType',
-    'fileSize', 'fileHash', 'videoLink', 'durationSec', 'submittedAt',
+    'fileSize', 'fileHash', 'mediaHash', 'imageFingerprint', 'videoLink', 'durationSec', 'submittedAt',
   ];
   var sheet = getOrCreateSheet_(SHEET_SUBMISSIONS, headers);
   var data = sheet.getDataRange().getValues();
@@ -386,6 +388,8 @@ function readSubmissions_() {
       mimeType: obj.mimeType ? String(obj.mimeType) : '',
       fileSize: Number(obj.fileSize || 0),
       fileHash: obj.fileHash ? String(obj.fileHash) : '',
+      mediaHash: obj.mediaHash ? String(obj.mediaHash) : '',
+      imageFingerprint: obj.imageFingerprint ? String(obj.imageFingerprint) : '',
       videoLink: obj.videoLink ? String(obj.videoLink) : '',
       durationSec: Number(obj.durationSec || 0),
       submittedAt: String(obj.submittedAt || ''),

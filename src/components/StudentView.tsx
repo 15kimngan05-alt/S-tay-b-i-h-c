@@ -252,6 +252,8 @@ export const StudentView: React.FC<StudentViewProps> = ({
           mimeType: mediaToSend?.mimeType,
           fileSize: mediaToSend?.fileSize,
           fileHash: mediaToSend?.fileHash,
+          mediaHash: mediaToSend?.mediaHash,
+          imageFingerprint: mediaToSend?.imageFingerprint,
           videoLink: subType === 'video' && videoMode === 'link' ? videoLink.trim() : undefined,
           mediaUrl: subType === 'video' && videoMode === 'link' ? videoLink.trim() : undefined,
           durationSec: subType === 'audio' ? audioDuration : undefined,
