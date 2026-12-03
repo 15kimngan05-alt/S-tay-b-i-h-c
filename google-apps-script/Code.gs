@@ -1,8 +1,8 @@
 /**
  * Google Apps Script Backend chuẩn cho ứng dụng "Sổ Tay Ôn Bài" (Lớp 44 học sinh)
  * - Hỗ trợ GET: action=getAll, action=getByDate&date=...&subject=...
- * - Hỗ trợ POST: action=saveStudents, saveTask, deleteTask, submitWork
- * - Lưu trữ bền vững lên Google Sheets (3 trang tính: Students, Tasks, Submissions)
+ * - Hỗ trợ POST: action=saveStudents, saveTask, deleteTask, submitWork, saveClassLog, deleteClassLog
+ * - Lưu trữ bền vững lên Google Sheets (Students, Tasks, Submissions, NhatKyLop, Settings)
  * - Lưu tệp đa phương tiện (hình ảnh, âm thanh, video) lên Google Drive phân thư mục theo Ngày / Môn
  * - Khử trùng lặp theo submissionId (upsert) & ép định dạng chuỗi cho cột ngày để tránh lệch múi giờ.
  */
@@ -11,6 +11,7 @@ var DRIVE_ROOT_FOLDER_NAME = 'SoTayOnBai_Lop44';
 var SHEET_STUDENTS = 'Students';
 var SHEET_TASKS = 'Tasks';
 var SHEET_SUBMISSIONS = 'Submissions';
+var SHEET_CLASS_LOGS = 'NhatKyLop';
 var SHEET_SETTINGS = 'Settings';
 
 function doGet(e) {
@@ -23,6 +24,7 @@ function doGet(e) {
       var subject = String(params.subject || '').trim().toLowerCase();
       var allTasks = readTasks_();
       var allSubs = readSubmissions_();
+      var allLogs = readClassLogs_();
 
       var filteredTasks = allTasks.filter(function (t) {
         if (date && t.date !== date) return false;
@@ -34,11 +36,24 @@ function doGet(e) {
         if (subject && String(s.subject || '').toLowerCase() !== subject) return false;
         return true;
       });
+      var filteredLogs = allLogs.filter(function (l) {
+        if (date && l.date !== date) return false;
+        if (subject && String(l.subject || '').toLowerCase() !== subject) return false;
+        return true;
+      });
 
       return jsonResponse_({
         ok: true,
         tasks: filteredTasks,
         submissions: filteredSubs,
+        classLogs: filteredLogs,
+      });
+    }
+
+    if (action === 'getClassLogs') {
+      return jsonResponse_({
+        ok: true,
+        classLogs: readClassLogs_(),
       });
     }
 
@@ -49,6 +64,7 @@ function doGet(e) {
       students: readStudents_(),
       tasks: readTasks_(),
       submissions: readSubmissions_(),
+      classLogs: readClassLogs_(),
     });
   } catch (err) {
     return jsonResponse_({
@@ -88,6 +104,16 @@ function doPost(e) {
         submissionId: saved.submissionId,
         mediaUrl: saved.mediaUrl || '',
       });
+    }
+
+    if (action === 'saveClassLog') {
+      var savedLog = saveClassLog_(body);
+      return jsonResponse_({ ok: true, logId: savedLog.logId });
+    }
+
+    if (action === 'deleteClassLog') {
+      deleteClassLog_(body.logId, body.date, body.subject);
+      return jsonResponse_({ ok: true, deletedLogId: body.logId || '' });
     }
 
     return jsonResponse_({ ok: false, error: 'Action không hợp lệ: ' + action });
@@ -396,4 +422,150 @@ function readSubmissions_() {
     });
   }
   return out;
+}
+
+function getClassLogHeaders_() {
+  return [
+    'logId', 'date', 'subject', 'lessonTitle', 'taughtSection',
+    'progressStatus', 'note', 'recordedBy', 'updatedAt',
+  ];
+}
+
+function saveClassLog_(log) {
+  var headers = getClassLogHeaders_();
+  var sheet = getOrCreateSheet_(SHEET_CLASS_LOGS, headers);
+  var colHeaders = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0].map(function (h) {
+    return String(h).trim();
+  });
+
+  var dateNormalized = normalizeDateStr_(log.date);
+  var subjectStr = String(log.subject || '').trim();
+  var logId = String(log.logId || ('log_' + dateNormalized + '_' + subjectStr.toLowerCase().replace(/\s+/g, '')));
+
+  var noteVal = log.note !== undefined ? String(log.note || '') : String(log.progressNote || '');
+  var recordedByVal = log.recordedBy !== undefined ? String(log.recordedBy || '') : String(log.recorderName || '');
+  var lessonTitleVal = log.lessonTitle !== undefined
+    ? String(log.lessonTitle || '')
+    : String(log.content || log.lesson || '');
+  var taughtSectionVal = log.taughtSection !== undefined
+    ? String(log.taughtSection || '')
+    : String(log.section || '');
+
+  var recordMap = {
+    logId: logId,
+    date: "'" + dateNormalized,
+    subject: subjectStr,
+    lessonTitle: lessonTitleVal,
+    taughtSection: taughtSectionVal,
+    progressStatus: String(log.progressStatus || 'completed'),
+    note: noteVal,
+    progressNote: noteVal,
+    recordedBy: recordedByVal,
+    recorderName: recordedByVal,
+    updatedAt: String(log.updatedAt || new Date().toISOString()),
+  };
+
+  var rowValues = colHeaders.map(function (h) {
+    return recordMap.hasOwnProperty(h) ? recordMap[h] : '';
+  });
+
+  var rows = sheet.getDataRange().getValues();
+  var idColIdx = colHeaders.indexOf('logId');
+  var dateColIdx = colHeaders.indexOf('date');
+  var subjectColIdx = colHeaders.indexOf('subject');
+
+  for (var i = 1; i < rows.length; i++) {
+    var matchById = idColIdx >= 0 && String(rows[i][idColIdx]) === logId;
+    var matchComposite =
+      !log.logId &&
+      dateColIdx >= 0 &&
+      subjectColIdx >= 0 &&
+      normalizeDateStr_(rows[i][dateColIdx]) === dateNormalized &&
+      String(rows[i][subjectColIdx]).trim().toLowerCase() === subjectStr.toLowerCase();
+    if (matchById || matchComposite) {
+      sheet.getRange(i + 1, 1, 1, colHeaders.length).setValues([rowValues]);
+      return { logId: logId };
+    }
+  }
+
+  sheet.appendRow(rowValues);
+  return { logId: logId };
+}
+
+function deleteClassLog_(logId, date, subject) {
+  var sheet = getOrCreateSheet_(SHEET_CLASS_LOGS, getClassLogHeaders_());
+  var data = sheet.getDataRange().getValues();
+  if (data.length <= 1) return;
+  var colHeaders = data[0].map(function (h) { return String(h).trim(); });
+  var idColIdx = colHeaders.indexOf('logId');
+  var dateColIdx = colHeaders.indexOf('date');
+  var subjectColIdx = colHeaders.indexOf('subject');
+
+  for (var i = data.length - 1; i >= 1; i--) {
+    var matchById = logId && idColIdx >= 0 && String(data[i][idColIdx]) === String(logId);
+    var matchComposite =
+      !logId &&
+      date &&
+      subject &&
+      dateColIdx >= 0 &&
+      subjectColIdx >= 0 &&
+      normalizeDateStr_(data[i][dateColIdx]) === normalizeDateStr_(date) &&
+      String(data[i][subjectColIdx]).trim().toLowerCase() === String(subject).trim().toLowerCase();
+    if (matchById || matchComposite) {
+      sheet.deleteRow(i + 1);
+    }
+  }
+}
+
+function readClassLogsFromSheet_(sheet) {
+  var data = sheet.getDataRange().getValues();
+  if (data.length <= 1) return [];
+
+  var colHeaders = data[0].map(function (h) { return String(h).trim(); });
+  var out = [];
+  for (var i = 1; i < data.length; i++) {
+    var row = data[i];
+    var obj = {};
+    for (var c = 0; c < colHeaders.length; c++) {
+      obj[colHeaders[c]] = row[c];
+    }
+    var dateVal = normalizeDateStr_(obj.date);
+    var subjectVal = String(obj.subject || '').trim();
+    var logIdVal = String(obj.logId || (dateVal && subjectVal ? ('log_' + dateVal + '_' + subjectVal.toLowerCase().replace(/\s+/g, '')) : ''));
+    if (!logIdVal || !subjectVal) continue;
+    out.push({
+      logId: logIdVal,
+      date: dateVal,
+      subject: subjectVal,
+      lessonTitle: String(obj.lessonTitle || obj.content || obj.lesson || ''),
+      taughtSection: String(obj.taughtSection || obj.section || ''),
+      progressStatus: String(obj.progressStatus || 'completed'),
+      note: String(obj.note !== undefined && obj.note !== '' ? obj.note : (obj.progressNote || '')),
+      recordedBy: String(obj.recordedBy !== undefined && obj.recordedBy !== '' ? obj.recordedBy : (obj.recorderName || '')),
+      updatedAt: String(obj.updatedAt || ''),
+    });
+  }
+  return out;
+}
+
+function readClassLogs_() {
+  var sheet = getOrCreateSheet_(SHEET_CLASS_LOGS, getClassLogHeaders_());
+  var mainLogs = readClassLogsFromSheet_(sheet);
+
+  // Also merge any legacy sheet named "ClassLogs" if present so older test rows are not orphaned
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var legacySheet = ss.getSheetByName('ClassLogs');
+  if (!legacySheet || legacySheet.getLastRow() <= 1) {
+    return mainLogs;
+  }
+
+  var byId = {};
+  mainLogs.forEach(function (l) { byId[l.logId] = l; });
+  readClassLogsFromSheet_(legacySheet).forEach(function (l) {
+    if (!byId[l.logId]) {
+      byId[l.logId] = l;
+      mainLogs.push(l);
+    }
+  });
+  return mainLogs;
 }

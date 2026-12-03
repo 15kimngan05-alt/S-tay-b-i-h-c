@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  BookOpenCheck,
   BookPlus,
   Calendar,
   CheckCircle2,
@@ -21,8 +22,9 @@ import {
   Video,
   X,
 } from 'lucide-react';
-import { FIXED_CLASS_SIZE } from '../data/defaultStudents';
+import { FIXED_CLASS_SIZE, POPULAR_SUBJECTS } from '../data/defaultStudents';
 import {
+  ClassLessonLog,
   DuplicatePair,
   MultiSubjectReuseGroup,
   SimilarityMatch,
@@ -30,6 +32,10 @@ import {
   StudyTask,
   Submission,
 } from '../types';
+import {
+  findLatestClassLogForSubject,
+  getProgressStatusLabel,
+} from '../utils/lessonProgress';
 import {
   computeGlobalDuplicateAnalysis,
   formatDateVi,
@@ -46,9 +52,10 @@ interface TeacherViewProps {
   onSelectDate: (date: string) => void;
   tasks: StudyTask[];
   submissions: Submission[];
+  classLogs: ClassLessonLog[];
   syncing: boolean;
   onSyncNow: () => Promise<void>;
-  onOpenAddTask: () => void;
+  onOpenAddTask: (preselectedSubject?: string) => void;
   onOpenEditTask: (task: StudyTask) => void;
   onDeleteTask: (task: StudyTask) => Promise<void>;
   onOpenCopyTasks: () => void;
@@ -58,6 +65,7 @@ interface TeacherViewProps {
 }
 
 type StudentFilter = 'all' | 'missing' | 'submitted' | 'similarity';
+type TeacherTab = 'roster' | 'class_progress';
 
 export const TeacherView: React.FC<TeacherViewProps> = ({
   className,
@@ -66,6 +74,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
   onSelectDate,
   tasks,
   submissions,
+  classLogs,
   syncing,
   onSyncNow,
   onOpenAddTask,
@@ -81,6 +90,39 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
     [tasks, selectedDate],
   );
 
+  const dayClassLogs = useMemo(
+    () => classLogs.filter((l) => l.date === selectedDate),
+    [classLogs, selectedDate],
+  );
+
+  const subjectProgressRows = useMemo(() => {
+    const subjectsSet = new Map<string, string>();
+    for (const s of POPULAR_SUBJECTS) {
+      subjectsSet.set(s.toLowerCase(), s);
+    }
+    for (const l of classLogs) {
+      const k = l.subject.trim().toLowerCase();
+      if (k && !subjectsSet.has(k)) subjectsSet.set(k, l.subject.trim());
+    }
+    for (const t of dayTasks) {
+      const k = t.subject.trim().toLowerCase();
+      if (k && !subjectsSet.has(k)) subjectsSet.set(k, t.subject.trim());
+    }
+
+    return Array.from(subjectsSet.values()).map((subj) => {
+      const latestLog = findLatestClassLogForSubject(classLogs, subj, selectedDate);
+      const todayTask =
+        dayTasks.find((t) => t.subject.trim().toLowerCase() === subj.toLowerCase()) || null;
+      return {
+        subject: subj,
+        latestLog,
+        todayTask,
+        isLoggedToday: latestLog?.date === selectedDate,
+      };
+    });
+  }, [classLogs, dayTasks, selectedDate]);
+
+  const [teacherTab, setTeacherTab] = useState<TeacherTab>('roster');
   const [selectedTaskId, setSelectedTaskId] = useState<string>('');
   const [filter, setFilter] = useState<StudentFilter>('all');
   const [searchTerm, setSearchTerm] = useState('');
@@ -344,7 +386,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              onClick={onOpenAddTask}
+              onClick={() => onOpenAddTask()}
               className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-blue-700 px-3.5 py-2 text-xs sm:text-sm font-semibold text-white transition-colors hover:bg-blue-800 whitespace-nowrap"
             >
               <BookPlus className="h-4 w-4" />
@@ -404,8 +446,230 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
         </div>
       )}
 
-      {/* Subject Switcher for Selected Date */}
-      {dayTasks.length === 0 ? (
+      {/* Teacher View Sub-Tabs: Roster & Submissions vs Class Progress Logs */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white p-1">
+          <button
+            type="button"
+            onClick={() => setTeacherTab('roster')}
+            className={`inline-flex min-h-[38px] items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs sm:text-sm font-semibold transition-colors whitespace-nowrap ${
+              teacherTab === 'roster'
+                ? 'bg-slate-900 text-white'
+                : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'
+            }`}
+          >
+            <Users className="h-4 w-4" />
+            Theo dõi 44 HS &amp; Nhiệm vụ
+          </button>
+          <button
+            type="button"
+            onClick={() => setTeacherTab('class_progress')}
+            className={`inline-flex min-h-[38px] items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs sm:text-sm font-semibold transition-colors whitespace-nowrap tabular-nums ${
+              teacherTab === 'class_progress'
+                ? 'bg-teal-700 text-white'
+                : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'
+            }`}
+          >
+            <BookOpenCheck className="h-4 w-4" />
+            Tiến độ trên lớp ({dayClassLogs.length} môn ngày này)
+          </button>
+        </div>
+      </div>
+
+      {teacherTab === 'class_progress' ? (
+        <section className="space-y-5">
+          {/* Today's Class Logs from Class Officer */}
+          <div className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-5 space-y-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-base font-bold text-slate-900">
+                  Nhật ký bài đã học trên lớp ngày {formatDateVi(selectedDate)}
+                </h3>
+                <p className="text-xs text-slate-500">
+                  Dữ liệu do Cán bộ lớp cập nhật sau tiết học để GVCN theo dõi tiến độ toàn lớp.
+                </p>
+              </div>
+              <span className="text-xs font-semibold text-teal-700 tabular-nums">
+                {dayClassLogs.length} môn đã ghi trong ngày
+              </span>
+            </div>
+
+            {dayClassLogs.length === 0 ? (
+              <p className="rounded-xl border border-dashed border-slate-200 bg-slate-50 px-4 py-6 text-center text-xs sm:text-sm text-slate-500">
+                Ngày {formatDateVi(selectedDate)} chưa có bản ghi nhật ký nào từ Cán bộ lớp. Thầy/cô có thể xem mốc gần nhất của các môn ở bảng bên dưới.
+              </p>
+            ) : (
+              <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                {dayClassLogs.map((log) => {
+                  const matchedTask = dayTasks.find(
+                    (t) => t.subject.trim().toLowerCase() === log.subject.trim().toLowerCase(),
+                  );
+                  return (
+                    <div
+                      key={log.logId}
+                      className="flex flex-col justify-between rounded-xl border border-slate-200 bg-slate-50/60 p-3.5 space-y-2.5"
+                    >
+                      <div className="space-y-1">
+                        <div className="flex flex-wrap items-center justify-between gap-1 text-xs">
+                          <span className="font-bold text-teal-700">{log.subject}</span>
+                          <span
+                            className={`font-semibold ${
+                              log.progressStatus === 'completed'
+                                ? 'text-emerald-700'
+                                : log.progressStatus === 'in_progress'
+                                  ? 'text-amber-700'
+                                  : 'text-rose-700'
+                            }`}
+                          >
+                            {getProgressStatusLabel(log.progressStatus)}
+                          </span>
+                        </div>
+                        <h4 className="text-sm font-bold text-slate-900">{log.lessonTitle}</h4>
+                        {log.taughtSection && (
+                          <p className="text-xs text-slate-700">Đã dạy tới: {log.taughtSection}</p>
+                        )}
+                        {log.note && (
+                          <p className="text-xs text-slate-600">Ghi chú: {log.note}</p>
+                        )}
+                        <p className="text-[11px] text-slate-400 tabular-nums">
+                          {log.recordedBy || 'Cán bộ lớp'} · {formatTimeShort(log.updatedAt)}
+                        </p>
+                      </div>
+
+                      <div className="border-t border-slate-200 pt-2.5 flex items-center justify-between gap-2">
+                        {matchedTask ? (
+                          <button
+                            type="button"
+                            onClick={() => onOpenEditTask(matchedTask)}
+                            className="text-xs font-semibold text-blue-700 hover:underline"
+                          >
+                            Đã giao: {matchedTask.lessonTitle}
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => onOpenAddTask(log.subject)}
+                            className="inline-flex items-center gap-1 rounded-lg bg-blue-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-800 whitespace-nowrap"
+                          >
+                            <BookPlus className="h-3.5 w-3.5" />
+                            Giao bài ôn môn này
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {/* All Subjects Latest Progress Matrix */}
+          <div className="rounded-2xl border border-slate-200 bg-white overflow-hidden">
+            <div className="border-b border-slate-200 px-4 py-3.5 sm:px-5">
+              <h3 className="text-sm font-bold text-slate-900">
+                Tổng hợp tiến độ mới nhất các môn (tính đến {formatDateVi(selectedDate)})
+              </h3>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full min-w-[760px] text-left text-xs sm:text-sm">
+                <thead className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-600">
+                  <tr>
+                    <th className="px-4 py-3">Môn học</th>
+                    <th className="px-4 py-3">Ngày ghi gần nhất</th>
+                    <th className="px-4 py-3">Nội dung đã học &amp; phần dạy tới</th>
+                    <th className="px-4 py-3">Trạng thái</th>
+                    <th className="px-4 py-3">Nhiệm vụ ngày {formatDateVi(selectedDate)}</th>
+                    <th className="px-4 py-3 text-right">Thao tác</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {subjectProgressRows.map((row) => (
+                    <tr key={row.subject} className="hover:bg-slate-50/70">
+                      <td className="px-4 py-3 font-bold text-slate-900 whitespace-nowrap">
+                        {row.subject}
+                      </td>
+                      <td className="px-4 py-3 text-xs text-slate-600 tabular-nums whitespace-nowrap">
+                        {row.latestLog ? (
+                          <span className={row.isLoggedToday ? 'font-semibold text-teal-700' : ''}>
+                            {formatDateVi(row.latestLog.date)}
+                          </span>
+                        ) : (
+                          <span className="text-slate-400">Chưa có nhật ký</span>
+                        )}
+                      </td>
+                      <td className="px-4 py-3 text-xs text-slate-700 max-w-xs">
+                        {row.latestLog ? (
+                          <div className="space-y-0.5">
+                            <p className="font-semibold text-slate-900">
+                              {row.latestLog.lessonTitle}
+                            </p>
+                            {(row.latestLog.taughtSection || row.latestLog.note) && (
+                              <p className="text-[11px] text-slate-500">
+                                {[row.latestLog.taughtSection, row.latestLog.note]
+                                  .filter(Boolean)
+                                  .join(' · ')}
+                              </p>
+                            )}
+                          </div>
+                        ) : (
+                          <span className="text-slate-400">—</span>
+                        )}
+                      </td>
+                      <td className="px-4 py-3 text-xs whitespace-nowrap">
+                        {row.latestLog ? (
+                          <span
+                            className={`font-semibold ${
+                              row.latestLog.progressStatus === 'completed'
+                                ? 'text-emerald-700'
+                                : row.latestLog.progressStatus === 'in_progress'
+                                  ? 'text-amber-700'
+                                  : 'text-rose-700'
+                            }`}
+                          >
+                            {getProgressStatusLabel(row.latestLog.progressStatus)}
+                          </span>
+                        ) : (
+                          <span className="text-slate-400">—</span>
+                        )}
+                      </td>
+                      <td className="px-4 py-3 text-xs">
+                        {row.todayTask ? (
+                          <span className="font-medium text-blue-700">
+                            {row.todayTask.lessonTitle}
+                          </span>
+                        ) : (
+                          <span className="text-slate-400">Chưa giao</span>
+                        )}
+                      </td>
+                      <td className="px-4 py-3 text-right whitespace-nowrap">
+                        {row.todayTask ? (
+                          <button
+                            type="button"
+                            onClick={() => onOpenEditTask(row.todayTask!)}
+                            className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                          >
+                            <Edit3 className="h-3.5 w-3.5" />
+                            Sửa bài
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => onOpenAddTask(row.subject)}
+                            className="inline-flex items-center gap-1 rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-1 text-xs font-semibold text-blue-700 hover:bg-blue-100"
+                          >
+                            <BookPlus className="h-3.5 w-3.5" />
+                            Giao nhiệm vụ
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+      ) : dayTasks.length === 0 ? (
         <div className="rounded-2xl border border-dashed border-slate-300 bg-white px-6 py-12 text-center">
           <h3 className="text-base font-bold text-slate-900">
             Chưa có môn học nào được giao cho ngày {formatDateVi(selectedDate)}
@@ -416,7 +680,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
           <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
             <button
               type="button"
-              onClick={onOpenAddTask}
+              onClick={() => onOpenAddTask()}
               className="inline-flex items-center gap-2 rounded-xl bg-blue-700 px-4 py-2.5 text-sm font-semibold text-white hover:bg-blue-800"
             >
               <BookPlus className="h-4 w-4" />

@@ -1,4 +1,6 @@
-export type AppMode = 'student' | 'teacher';
+export type AppMode = 'student' | 'class_officer' | 'teacher';
+
+export type LessonProgressStatus = 'completed' | 'in_progress' | 'needs_review';
 
 export type SubmissionType = 'mindmap' | 'image' | 'audio' | 'video';
 
@@ -107,12 +109,32 @@ export interface MultiSubjectReuseGroup {
   hasRenamedFiles: boolean;
 }
 
-export type PendingActionType = 'saveStudents' | 'saveTask' | 'deleteTask' | 'submitWork';
+export interface ClassLessonLog {
+  logId: string;
+  date: string; // YYYY-MM-DD
+  subject: string;
+  lessonTitle: string;
+  taughtSection: string;
+  progressStatus: LessonProgressStatus;
+  note: string;
+  recordedBy: string;
+  updatedAt: string;
+  syncStatus?: 'synced' | 'pending' | 'error';
+  syncError?: string;
+}
+
+export type PendingActionType =
+  | 'saveStudents'
+  | 'saveTask'
+  | 'deleteTask'
+  | 'submitWork'
+  | 'saveClassLog'
+  | 'deleteClassLog';
 
 export interface PendingSyncItem {
   queueId: string;
   action: PendingActionType;
-  dedupeKey: string; // submissionId, taskId, or "students"
+  dedupeKey: string; // submissionId, taskId, logId, or "students"
   payload: Record<string, unknown>;
   localMediaKey?: string;
   createdAt: string;
@@ -125,6 +147,7 @@ export interface AppDataState {
   students: Student[];
   tasks: StudyTask[];
   submissions: Submission[];
+  classLogs: ClassLessonLog[];
   pendingQueue: PendingSyncItem[];
   lastSyncedAt: string | null;
 }

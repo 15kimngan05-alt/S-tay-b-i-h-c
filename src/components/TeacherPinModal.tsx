@@ -1,13 +1,15 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Eye, EyeOff, Lock, ShieldCheck, X } from 'lucide-react';
-import { verifyTeacherPin } from '../config/teacherAuth';
+import { ClipboardCheck, Eye, EyeOff, Lock, ShieldCheck, X } from 'lucide-react';
+import { verifyOfficerPin, verifyTeacherPin } from '../config/teacherAuth';
 
 interface TeacherPinModalProps {
+  role?: 'teacher' | 'class_officer';
   onSuccess: () => void;
   onCancel: () => void;
 }
 
 export const TeacherPinModal: React.FC<TeacherPinModalProps> = ({
+  role = 'teacher',
   onSuccess,
   onCancel,
 }) => {
@@ -16,6 +18,8 @@ export const TeacherPinModal: React.FC<TeacherPinModalProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [attempts, setAttempts] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
+
+  const isOfficer = role === 'class_officer';
 
   useEffect(() => {
     inputRef.current?.focus();
@@ -31,19 +35,26 @@ export const TeacherPinModal: React.FC<TeacherPinModalProps> = ({
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!pin.trim()) {
-      setError('Vui lòng nhập mã PIN giáo viên để tiếp tục.');
+      setError(
+        isOfficer
+          ? 'Vui lòng nhập mã PIN Cán bộ lớp để tiếp tục.'
+          : 'Vui lòng nhập mã PIN giáo viên để tiếp tục.',
+      );
       inputRef.current?.focus();
       return;
     }
 
-    if (verifyTeacherPin(pin)) {
+    const ok = isOfficer ? verifyOfficerPin(pin) : verifyTeacherPin(pin);
+    if (ok) {
       setError(null);
       onSuccess();
     } else {
       const nextAttempts = attempts + 1;
       setAttempts(nextAttempts);
       setError(
-        `Mã PIN không đúng (lần thử ${nextAttempts}). Phân hệ Giáo viên chủ nhiệm vẫn đang được khóa.`,
+        isOfficer
+          ? `Mã PIN không đúng (lần thử ${nextAttempts}). Phân hệ Cán bộ lớp vẫn đang được khóa.`
+          : `Mã PIN không đúng (lần thử ${nextAttempts}). Phân hệ Giáo viên chủ nhiệm vẫn đang được khóa.`,
       );
       setPin('');
       inputRef.current?.focus();
@@ -56,7 +67,7 @@ export const TeacherPinModal: React.FC<TeacherPinModalProps> = ({
       onClick={onCancel}
       role="dialog"
       aria-modal="true"
-      aria-labelledby="teacher-pin-title"
+      aria-labelledby="role-pin-title"
     >
       <div
         className="w-full max-w-sm overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl"
@@ -64,14 +75,22 @@ export const TeacherPinModal: React.FC<TeacherPinModalProps> = ({
       >
         <div className="flex items-center justify-between border-b border-slate-200 px-5 py-4">
           <div className="flex items-center gap-2.5">
-            <div className="inline-flex h-9 w-9 items-center justify-center rounded-xl bg-blue-50 text-blue-700">
-              <Lock className="h-4 w-4" />
+            <div
+              className={`inline-flex h-9 w-9 items-center justify-center rounded-xl ${
+                isOfficer ? 'bg-teal-50 text-teal-700' : 'bg-blue-50 text-blue-700'
+              }`}
+            >
+              {isOfficer ? <ClipboardCheck className="h-4 w-4" /> : <Lock className="h-4 w-4" />}
             </div>
             <div>
-              <h2 id="teacher-pin-title" className="text-base font-bold text-slate-900">
-                Đăng nhập Giáo viên
+              <h2 id="role-pin-title" className="text-base font-bold text-slate-900">
+                {isOfficer ? 'Đăng nhập Cán bộ lớp' : 'Đăng nhập Giáo viên'}
               </h2>
-              <p className="text-xs text-slate-500">Khu vực quản lý lớp 44 học sinh</p>
+              <p className="text-xs text-slate-500">
+                {isOfficer
+                  ? 'Ghi nhật ký nội dung đã học trên lớp'
+                  : 'Khu vực quản lý lớp 44 học sinh'}
+              </p>
             </div>
           </div>
           <button
@@ -86,17 +105,19 @@ export const TeacherPinModal: React.FC<TeacherPinModalProps> = ({
 
         <form onSubmit={handleSubmit} className="p-5 space-y-4">
           <p className="text-sm leading-relaxed text-slate-600">
-            Nhập mã PIN giáo viên chủ nhiệm để mở bảng theo dõi nộp bài, quản lý danh sách lớp và đối chiếu trùng ý.
+            {isOfficer
+              ? 'Nhập mã PIN riêng của Cán bộ lớp (Ban cán sự) để ghi nhận tên bài và tiến độ đã học từng môn trên lớp.'
+              : 'Nhập mã PIN giáo viên chủ nhiệm để mở bảng theo dõi nộp bài, quản lý danh sách lớp và đối chiếu trùng ý.'}
           </p>
 
           <div>
-            <label htmlFor="teacher-pin-input" className="block text-xs font-semibold text-slate-700">
-              Mã PIN giáo viên
+            <label htmlFor="role-pin-input" className="block text-xs font-semibold text-slate-700">
+              {isOfficer ? 'Mã PIN Cán bộ lớp' : 'Mã PIN giáo viên'}
             </label>
             <div className="relative mt-1.5">
               <input
                 ref={inputRef}
-                id="teacher-pin-input"
+                id="role-pin-input"
                 type={showPin ? 'text' : 'password'}
                 inputMode="numeric"
                 autoComplete="off"
@@ -109,7 +130,9 @@ export const TeacherPinModal: React.FC<TeacherPinModalProps> = ({
                 className={`min-h-[44px] w-full rounded-xl border bg-white py-2.5 pr-11 pl-3.5 font-mono text-base tracking-widest text-slate-900 placeholder:font-sans placeholder:tracking-normal placeholder:text-sm placeholder:text-slate-400 focus:outline-none ${
                   error
                     ? 'border-rose-400 focus:border-rose-600'
-                    : 'border-slate-300 focus:border-blue-600'
+                    : isOfficer
+                      ? 'border-slate-300 focus:border-teal-600'
+                      : 'border-slate-300 focus:border-blue-600'
                 }`}
               />
               <button
@@ -142,7 +165,11 @@ export const TeacherPinModal: React.FC<TeacherPinModalProps> = ({
             </button>
             <button
               type="submit"
-              className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl bg-blue-700 px-4 py-2 text-sm font-semibold text-white transition-colors hover:bg-blue-800 whitespace-nowrap"
+              className={`inline-flex min-h-[42px] items-center gap-1.5 rounded-xl px-4 py-2 text-sm font-semibold text-white transition-colors whitespace-nowrap ${
+                isOfficer
+                  ? 'bg-teal-700 hover:bg-teal-800'
+                  : 'bg-blue-700 hover:bg-blue-800'
+              }`}
             >
               <ShieldCheck className="h-4 w-4" />
               Mở khóa phân hệ

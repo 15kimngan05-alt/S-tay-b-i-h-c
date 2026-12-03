@@ -1,12 +1,28 @@
-import React, { useState } from 'react';
-import { Sparkles, X } from 'lucide-react';
+import React, { useMemo, useState } from 'react';
+import {
+  AlertTriangle,
+  BookOpenCheck,
+  CheckCircle2,
+  Lightbulb,
+  Sparkles,
+  Wand2,
+  X,
+} from 'lucide-react';
 import { generateSuggestedMindmap, POPULAR_SUBJECTS } from '../data/defaultStudents';
-import { MindmapBranch, StudyTask } from '../types';
+import { ClassLessonLog, MindmapBranch, StudyTask } from '../types';
+import {
+  compareTaskWithClassLog,
+  getProgressStatusLabel,
+  suggestNextLessonFromClassLog,
+} from '../utils/lessonProgress';
+import { formatDateVi } from '../utils/vietnamese';
 import { MindmapEditor } from './MindmapEditor';
 
 interface TaskModalProps {
   date: string;
   initialTask?: StudyTask | null;
+  initialSubject?: string;
+  classLogs: ClassLessonLog[];
   onClose: () => void;
   onSave: (task: StudyTask) => Promise<void>;
 }
@@ -14,10 +30,13 @@ interface TaskModalProps {
 export const TaskModal: React.FC<TaskModalProps> = ({
   date,
   initialTask,
+  initialSubject,
+  classLogs,
   onClose,
   onSave,
 }) => {
-  const [subject, setSubject] = useState(initialTask?.subject || '');
+  const [taskDate, setTaskDate] = useState(initialTask?.date || date);
+  const [subject, setSubject] = useState(initialTask?.subject || initialSubject || '');
   const [lessonTitle, setLessonTitle] = useState(initialTask?.lessonTitle || '');
   const [focusContent, setFocusContent] = useState(initialTask?.focusContent || '');
   const [deadline, setDeadline] = useState(initialTask?.deadline || '');
@@ -31,6 +50,42 @@ export const TaskModal: React.FC<TaskModalProps> = ({
   );
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [appliedNotice, setAppliedNotice] = useState<string | null>(null);
+
+  // 1. Tự động suy luận gợi ý tên bài / nội dung tiếp theo từ nhật ký Cán bộ lớp
+  const suggestion = useMemo(
+    () =>
+      suggestNextLessonFromClassLog({
+        subject,
+        date: taskDate,
+        classLogs,
+      }),
+    [subject, taskDate, classLogs],
+  );
+
+  // 2. Tự động đối chiếu giữa nhiệm vụ GVCN đang nhập và nhật ký bài đã học trên lớp
+  const comparison = useMemo(
+    () =>
+      compareTaskWithClassLog({
+        subject,
+        lessonTitle,
+        focusContent,
+        date: taskDate,
+        classLogs,
+      }),
+    [subject, lessonTitle, focusContent, taskDate, classLogs],
+  );
+
+  const handleApplySuggestion = () => {
+    if (!suggestion.canApply || !suggestion.suggestedTitle) return;
+    setLessonTitle(suggestion.suggestedTitle);
+    if (!focusContent.trim() && suggestion.suggestedFocus) {
+      setFocusContent(suggestion.suggestedFocus);
+    }
+    setError(null);
+    setAppliedNotice('Đã điền gợi ý vào ô Tên bài — thầy/cô có thể chỉnh sửa tự do trước khi lưu.');
+    window.setTimeout(() => setAppliedNotice(null), 4000);
+  };
 
   const handleAutoSuggest = () => {
     if (!subject.trim()) {
@@ -38,7 +93,9 @@ export const TaskModal: React.FC<TaskModalProps> = ({
       return;
     }
     setError(null);
-    setSuggestedMindmap(generateSuggestedMindmap(subject.trim(), lessonTitle.trim(), focusContent.trim()));
+    setSuggestedMindmap(
+      generateSuggestedMindmap(subject.trim(), lessonTitle.trim(), focusContent.trim()),
+    );
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -62,13 +119,11 @@ export const TaskModal: React.FC<TaskModalProps> = ({
         }))
         .filter((b) => b.title || b.keywords.length > 0);
 
-      const taskId =
-        initialTask?.taskId ||
-        `task_${date}_${Date.now().toString(36)}`;
+      const taskId = initialTask?.taskId || `task_${taskDate}_${Date.now().toString(36)}`;
 
       await onSave({
         taskId,
-        date,
+        date: taskDate,
         subject: subject.trim(),
         lessonTitle: lessonTitle.trim(),
         focusContent: focusContent.trim(),
@@ -90,7 +145,9 @@ export const TaskModal: React.FC<TaskModalProps> = ({
             <h2 className="text-lg font-bold text-slate-900">
               {initialTask ? 'Chỉnh sửa môn / nhiệm vụ' : 'Thêm môn / nhiệm vụ ôn bài'}
             </h2>
-            <p className="text-xs text-slate-500">Áp dụng cho ngày {date} · Cả lớp 44 học sinh</p>
+            <p className="text-xs text-slate-500 tabular-nums">
+              Áp dụng cho ngày {formatDateVi(taskDate)} · Cả lớp 44 học sinh
+            </p>
           </div>
           <button
             type="button"
@@ -103,12 +160,31 @@ export const TaskModal: React.FC<TaskModalProps> = ({
         </div>
 
         <form onSubmit={handleSubmit} className="flex-1 overflow-y-auto px-5 py-4 space-y-5">
+          <div className="grid gap-4 sm:grid-cols-3">
+            <div className="sm:col-span-2">
+              <label className="block text-sm font-semibold text-slate-900">
+                Môn học <span className="text-rose-600">*</span>
+              </label>
+              <p className="mt-0.5 text-xs text-slate-500">
+                Chọn nhanh môn học để tự động đối chiếu &amp; gợi ý từ nhật ký lớp
+              </p>
+            </div>
+            <div>
+              <label htmlFor="task-modal-date" className="block text-xs font-semibold text-slate-700">
+                Ngày giao nhiệm vụ
+              </label>
+              <input
+                id="task-modal-date"
+                type="date"
+                value={taskDate}
+                onChange={(e) => setTaskDate(e.target.value)}
+                className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-1.5 text-xs font-semibold text-slate-900 focus:border-blue-600 focus:outline-none"
+              />
+            </div>
+          </div>
+
           <div>
-            <label className="block text-sm font-semibold text-slate-900">
-              Môn học <span className="text-rose-600">*</span>
-            </label>
-            <p className="mt-0.5 text-xs text-slate-500">Chọn nhanh môn phổ biến hoặc tự nhập tên môn tùy ý</p>
-            <div className="mt-2 flex flex-wrap gap-1.5">
+            <div className="flex flex-wrap gap-1.5">
               {POPULAR_SUBJECTS.map((subj) => {
                 const active = subject.trim().toLowerCase() === subj.toLowerCase();
                 return (
@@ -136,6 +212,121 @@ export const TaskModal: React.FC<TaskModalProps> = ({
             />
           </div>
 
+          {/* 1. Khung Đối chiếu "Nội dung đã học trên lớp do Cán bộ lớp ghi nhận" */}
+          {subject.trim() && (
+            <div
+              className={`rounded-xl border p-3.5 space-y-2 ${
+                comparison.status === 'matched'
+                  ? 'border-emerald-200 bg-emerald-50/70'
+                  : comparison.status === 'ahead_or_unrecorded'
+                    ? 'border-amber-200 bg-amber-50/70'
+                    : 'border-slate-200 bg-slate-50'
+              }`}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs font-bold text-slate-900">
+                  <BookOpenCheck className="h-4 w-4 text-teal-700 shrink-0" />
+                  <span>Nội dung đã học trên lớp do Cán bộ lớp ghi nhận</span>
+                </div>
+                <span
+                  className={`inline-flex items-center gap-1 text-xs font-bold ${
+                    comparison.status === 'matched'
+                      ? 'text-emerald-700'
+                      : comparison.status === 'ahead_or_unrecorded'
+                        ? 'text-amber-800'
+                        : 'text-slate-600'
+                  }`}
+                >
+                  {comparison.status === 'matched' ? (
+                    <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                  ) : comparison.status === 'ahead_or_unrecorded' ? (
+                    <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                  ) : null}
+                  {comparison.statusLabel}
+                </span>
+              </div>
+
+              {comparison.latestLog ? (
+                <div className="rounded-lg border border-white/80 bg-white/85 px-3 py-2 text-xs space-y-1">
+                  <p className="text-slate-500 tabular-nums">
+                    <span className="font-semibold text-teal-800">
+                      Ngày {formatDateVi(comparison.latestLog.date)}
+                    </span>
+                    <span aria-hidden="true"> · </span>
+                    <span>{getProgressStatusLabel(comparison.latestLog.progressStatus)}</span>
+                    {comparison.latestLog.recordedBy ? (
+                      <>
+                        <span aria-hidden="true"> · </span>
+                        <span>Ghi bởi: {comparison.latestLog.recordedBy}</span>
+                      </>
+                    ) : null}
+                  </p>
+                  <p className="font-bold text-slate-900">{comparison.latestLog.lessonTitle}</p>
+                  {(comparison.latestLog.taughtSection || comparison.latestLog.note) && (
+                    <p className="text-slate-600">
+                      {comparison.latestLog.taughtSection
+                        ? `Đã dạy tới: ${comparison.latestLog.taughtSection}`
+                        : ''}
+                      {comparison.latestLog.taughtSection && comparison.latestLog.note
+                        ? ' · '
+                        : ''}
+                      {comparison.latestLog.note
+                        ? `Ghi chú: ${comparison.latestLog.note}`
+                        : ''}
+                    </p>
+                  )}
+                </div>
+              ) : null}
+
+              <p className="text-xs text-slate-700">
+                {comparison.detail}{' '}
+                {comparison.status === 'ahead_or_unrecorded' && (
+                  <span className="text-slate-500">
+                    (Cảnh báo chỉ mang tính đối chiếu hỗ trợ, thầy/cô vẫn lưu nhiệm vụ bình thường.)
+                  </span>
+                )}
+              </p>
+            </div>
+          )}
+
+          {/* 2. Hộp Gợi ý tự động tên bài / nội dung tiếp theo */}
+          {subject.trim() && (
+            <div className="rounded-xl border border-blue-200 bg-blue-50/70 p-3.5 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-xs font-bold text-blue-950">
+                  <Lightbulb className="h-4 w-4 text-blue-700 shrink-0" />
+                  <span>Gợi ý bài / nội dung tiếp theo</span>
+                  <span className="font-normal text-blue-700">{suggestion.disclaimer}</span>
+                </div>
+                {suggestion.canApply && (
+                  <button
+                    type="button"
+                    onClick={handleApplySuggestion}
+                    className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg bg-blue-700 px-3 py-1 text-xs font-semibold text-white transition-colors hover:bg-blue-800 whitespace-nowrap"
+                  >
+                    <Wand2 className="h-3.5 w-3.5" />
+                    Áp dụng gợi ý
+                  </button>
+                )}
+              </div>
+
+              <p className="text-xs text-blue-900">{suggestion.explanation}</p>
+
+              {suggestion.canApply && suggestion.suggestedTitle && (
+                <div className="rounded-lg border border-blue-100 bg-white px-3 py-2 text-xs">
+                  <p className="font-bold text-slate-900">{suggestion.suggestedTitle}</p>
+                  {suggestion.suggestedFocus && (
+                    <p className="mt-0.5 text-slate-600">{suggestion.suggestedFocus}</p>
+                  )}
+                </div>
+              )}
+
+              {appliedNotice && (
+                <p className="text-xs font-semibold text-emerald-700">{appliedNotice}</p>
+              )}
+            </div>
+          )}
+
           <div className="grid gap-4 sm:grid-cols-3">
             <div className="sm:col-span-2">
               <label className="block text-sm font-semibold text-slate-900">
@@ -150,7 +341,9 @@ export const TaskModal: React.FC<TaskModalProps> = ({
               />
             </div>
             <div>
-              <label className="block text-sm font-semibold text-slate-900">Hạn nộp (tùy chọn)</label>
+              <label className="block text-sm font-semibold text-slate-900">
+                Hạn nộp (tùy chọn)
+              </label>
               <input
                 type="text"
                 value={deadline}
@@ -162,7 +355,9 @@ export const TaskModal: React.FC<TaskModalProps> = ({
           </div>
 
           <div>
-            <label className="block text-sm font-semibold text-slate-900">Hướng dẫn ngắn cho học sinh</label>
+            <label className="block text-sm font-semibold text-slate-900">
+              Hướng dẫn ngắn cho học sinh
+            </label>
             <textarea
               rows={2}
               value={focusContent}

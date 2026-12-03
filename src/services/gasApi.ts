@@ -6,6 +6,8 @@ import {
 } from '../data/defaultStudents';
 import {
   AppDataState,
+  ClassLessonLog,
+  LessonProgressStatus,
   MindmapBranch,
   PendingSyncItem,
   Student,
@@ -179,6 +181,60 @@ function normalizeSubmissions(raw: unknown): Submission[] {
     .filter((x): x is Submission => x !== null);
 }
 
+function normalizeProgressStatus(raw: unknown): LessonProgressStatus {
+  const s = String(raw || 'completed').trim().toLowerCase();
+  if (
+    s === 'in_progress' ||
+    s.includes('dở dang') ||
+    s.includes('do dang') ||
+    s.includes('chưa xong') ||
+    s.includes('chua xong')
+  ) {
+    return 'in_progress';
+  }
+  if (s === 'needs_review' || s.includes('ôn thêm') || s.includes('on them')) {
+    return 'needs_review';
+  }
+  return 'completed';
+}
+
+function normalizeClassLogs(raw: unknown, preserveLocalStatus = false): ClassLessonLog[] {
+  const parsed = safeParseJson<unknown>(raw, []);
+  if (!Array.isArray(parsed)) return [];
+  return parsed
+    .map((item) => {
+      if (!item || typeof item !== 'object') return null;
+      const obj = item as Record<string, unknown>;
+      const date = normalizeIsoDate(obj.date);
+      const subject = String(obj.subject || '').trim();
+      const rawId = String(obj.logId || obj.id || '').trim();
+      const logId =
+        rawId ||
+        (date && subject ? `log_${date}_${subject.toLowerCase().replace(/\s+/g, '')}` : '');
+      if (!logId || !date || !subject) return null;
+      const rawSync = String(obj.syncStatus || '').toLowerCase();
+      const syncStatus: 'synced' | 'pending' | 'error' =
+        preserveLocalStatus && (rawSync === 'pending' || rawSync === 'error')
+          ? rawSync
+          : 'synced';
+      return {
+        logId,
+        date,
+        subject,
+        lessonTitle: String(
+          obj.lessonTitle ?? obj.content ?? obj.lesson ?? obj.title ?? '',
+        ).trim(),
+        taughtSection: String(obj.taughtSection ?? obj.section ?? obj.part ?? '').trim(),
+        progressStatus: normalizeProgressStatus(obj.progressStatus ?? obj.status),
+        note: String(obj.note ?? obj.progressNote ?? '').trim(),
+        recordedBy: String(obj.recordedBy ?? obj.recorderName ?? obj.author ?? '').trim(),
+        updatedAt: String(obj.updatedAt || new Date().toISOString()),
+        syncStatus,
+      } as ClassLessonLog;
+    })
+    .filter((x): x is ClassLessonLog => x !== null);
+}
+
 async function fetchGasJson(url: string, init?: RequestInit): Promise<Record<string, unknown>> {
   const controller = new AbortController();
   const timeoutId = window.setTimeout(() => controller.abort(), 22000);
@@ -230,12 +286,16 @@ export function loadLocalState(): AppDataState {
           : createDefaultStudents();
       const tasks = Array.isArray(parsed.tasks) ? parsed.tasks : createSampleTasks();
       const submissions = Array.isArray(parsed.submissions) ? parsed.submissions : [];
+      const classLogs = Array.isArray(parsed.classLogs)
+        ? normalizeClassLogs(parsed.classLogs, true)
+        : [];
       const pendingQueue = Array.isArray(parsed.pendingQueue) ? parsed.pendingQueue : [];
       return {
         className: parsed.className || 'Lớp chủ nhiệm · Sĩ số 44',
         students,
         tasks,
         submissions: deduplicateSubmissions(submissions),
+        classLogs: deduplicateClassLogs(classLogs),
         pendingQueue,
         lastSyncedAt: parsed.lastSyncedAt || null,
       };
@@ -249,6 +309,7 @@ export function loadLocalState(): AppDataState {
     students: createDefaultStudents(),
     tasks: createSampleTasks(getTodayIsoDate()),
     submissions: [],
+    classLogs: [],
     pendingQueue: [],
     lastSyncedAt: null,
   };
@@ -259,6 +320,7 @@ export function saveLocalState(state: AppDataState): void {
     const sanitized: AppDataState = {
       ...state,
       submissions: deduplicateSubmissions(state.submissions),
+      classLogs: deduplicateClassLogs(state.classLogs || []),
     };
     localStorage.setItem(STORAGE_KEY, JSON.stringify(sanitized));
   } catch (err) {
@@ -333,6 +395,36 @@ export function deduplicateTasks(list: StudyTask[]): StudyTask[] {
     }
   }
   return Array.from(byId.values());
+}
+
+export function deduplicateClassLogs(list: ClassLessonLog[]): ClassLessonLog[] {
+  const byId = new Map<string, ClassLessonLog>();
+  for (const item of list) {
+    if (!item.logId) continue;
+    const existing = byId.get(item.logId);
+    if (!existing) {
+      byId.set(item.logId, item);
+      continue;
+    }
+    const preferItem =
+      (existing.syncStatus !== 'synced' && item.syncStatus === 'synced') ||
+      new Date(item.updatedAt).getTime() >= new Date(existing.updatedAt).getTime();
+    const primary = preferItem ? item : existing;
+    const secondary = preferItem ? existing : item;
+    byId.set(item.logId, {
+      ...primary,
+      lessonTitle: primary.lessonTitle || secondary.lessonTitle,
+      taughtSection: primary.taughtSection || secondary.taughtSection,
+      note: primary.note || secondary.note,
+      recordedBy: primary.recordedBy || secondary.recordedBy,
+      syncStatus:
+        existing.syncStatus === 'synced' || item.syncStatus === 'synced' ? 'synced' : primary.syncStatus,
+    });
+  }
+  return Array.from(byId.values()).sort((a, b) => {
+    if (b.date !== a.date) return b.date.localeCompare(a.date);
+    return new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime();
+  });
 }
 
 function upsertPendingItem(queue: PendingSyncItem[], item: PendingSyncItem): PendingSyncItem[] {
@@ -498,6 +590,130 @@ export async function deleteTaskWithSync(
   return { nextState, synced, error };
 }
 
+export async function saveClassLogWithSync(
+  currentState: AppDataState,
+  log: ClassLessonLog,
+): Promise<{ nextState: AppDataState; synced: boolean; error?: string }> {
+  const payload = {
+    action: 'saveClassLog',
+    logId: log.logId,
+    date: log.date,
+    subject: log.subject,
+    lessonTitle: log.lessonTitle,
+    taughtSection: log.taughtSection,
+    progressStatus: log.progressStatus,
+    note: log.note,
+    recordedBy: log.recordedBy,
+    updatedAt: log.updatedAt,
+  };
+
+  let synced = false;
+  let error: string | undefined;
+  let pendingQueue = currentState.pendingQueue.filter(
+    (q) => !(q.action === 'deleteClassLog' && q.dedupeKey === log.logId),
+  );
+
+  if (typeof navigator === 'undefined' || navigator.onLine) {
+    try {
+      await postGas(payload);
+      synced = true;
+      pendingQueue = pendingQueue.filter(
+        (q) => !(q.action === 'saveClassLog' && q.dedupeKey === log.logId),
+      );
+    } catch (err) {
+      error = err instanceof Error ? err.message : 'Chưa kết nối được Google Apps Script';
+    }
+  } else {
+    error = 'Đang ngoại tuyến, đã lưu tạm nhật ký lớp trên máy';
+  }
+
+  if (!synced) {
+    pendingQueue = upsertPendingItem(pendingQueue, {
+      queueId: `q_log_${log.logId}_${Date.now()}`,
+      action: 'saveClassLog',
+      dedupeKey: log.logId,
+      payload,
+      createdAt: new Date().toISOString(),
+      attempts: 1,
+      lastError: error,
+    });
+  }
+
+  const finalLog: ClassLessonLog = {
+    ...log,
+    syncStatus: synced ? 'synced' : 'pending',
+    syncError: error,
+  };
+
+  const classLogs = deduplicateClassLogs([
+    finalLog,
+    ...(currentState.classLogs || []).filter((l) => l.logId !== log.logId),
+  ]);
+
+  const nextState: AppDataState = {
+    ...currentState,
+    classLogs,
+    pendingQueue,
+    lastSyncedAt: synced ? new Date().toISOString() : currentState.lastSyncedAt,
+  };
+  saveLocalState(nextState);
+  return { nextState, synced, error };
+}
+
+export async function deleteClassLogWithSync(
+  currentState: AppDataState,
+  log: ClassLessonLog,
+): Promise<{ nextState: AppDataState; synced: boolean; error?: string }> {
+  const classLogs = (currentState.classLogs || []).filter((l) => l.logId !== log.logId);
+  const payload = {
+    action: 'deleteClassLog',
+    logId: log.logId,
+    date: log.date,
+    subject: log.subject,
+  };
+
+  let synced = false;
+  let error: string | undefined;
+  let pendingQueue = currentState.pendingQueue.filter(
+    (q) => !(q.action === 'saveClassLog' && q.dedupeKey === log.logId),
+  );
+
+  if (typeof navigator === 'undefined' || navigator.onLine) {
+    try {
+      await postGas(payload);
+      synced = true;
+      pendingQueue = pendingQueue.filter(
+        (q) => !(q.action === 'deleteClassLog' && q.dedupeKey === log.logId),
+      );
+    } catch (err) {
+      error = err instanceof Error ? err.message : 'Chưa kết nối được Google Apps Script';
+    }
+  } else {
+    error = 'Đang ngoại tuyến, sẽ xóa nhật ký trên Google Sheets khi có mạng';
+  }
+
+  if (!synced) {
+    pendingQueue = upsertPendingItem(pendingQueue, {
+      queueId: `q_dellog_${log.logId}_${Date.now()}`,
+      action: 'deleteClassLog',
+      dedupeKey: log.logId,
+      payload,
+      createdAt: new Date().toISOString(),
+      attempts: 1,
+      lastError: error,
+    });
+  }
+
+  const nextState: AppDataState = {
+    ...currentState,
+    classLogs,
+    pendingQueue,
+    lastSyncedAt: synced ? new Date().toISOString() : currentState.lastSyncedAt,
+  };
+  saveLocalState(nextState);
+  return { nextState, synced, error };
+}
+
 export async function submitWorkWithSync(
   currentState: AppDataState,
   submission: Omit<Submission, 'syncStatus'>,
@@ -614,7 +830,7 @@ export async function submitWorkWithSync(
 export async function fetchByDateFromGas(
   date: string,
   subject?: string,
-): Promise<{ tasks: StudyTask[]; submissions: Submission[] } | null> {
+): Promise<{ tasks: StudyTask[]; submissions: Submission[]; classLogs: ClassLessonLog[] } | null> {
   try {
     const params = new URLSearchParams({ action: 'getByDate', date });
     if (subject) params.set('subject', subject);
@@ -623,6 +839,7 @@ export async function fetchByDateFromGas(
     return {
       tasks: normalizeTasks(payload.tasks),
       submissions: normalizeSubmissions(payload.submissions),
+      classLogs: normalizeClassLogs(payload.classLogs),
     };
   } catch {
     return null;
@@ -652,6 +869,7 @@ export async function syncWithGoogleAppsScript(
 
   let workingQueue = [...currentState.pendingQueue];
   let workingSubmissions = [...currentState.submissions];
+  let workingClassLogs = [...(currentState.classLogs || [])];
   let syncedCount = 0;
   let lastErrorMsg = '';
 
@@ -669,6 +887,14 @@ export async function syncWithGoogleAppsScript(
 
     try {
       const payloadToSend: Record<string, unknown> = { ...item.payload };
+      if (item.action === 'saveClassLog') {
+        if (payloadToSend.note === undefined && payloadToSend.progressNote !== undefined) {
+          payloadToSend.note = payloadToSend.progressNote;
+        }
+        if (payloadToSend.recordedBy === undefined && payloadToSend.recorderName !== undefined) {
+          payloadToSend.recordedBy = payloadToSend.recorderName;
+        }
+      }
       if (item.localMediaKey) {
         const media = await getLocalMediaBlob(item.localMediaKey);
         if (media) {
@@ -704,6 +930,12 @@ export async function syncWithGoogleAppsScript(
         if (item.localMediaKey && remoteUrl) {
           await removeLocalMediaBlob(item.localMediaKey);
         }
+      } else if (item.action === 'saveClassLog') {
+        workingClassLogs = workingClassLogs.map((l) =>
+          l.logId === item.dedupeKey
+            ? { ...l, syncStatus: 'synced', syncError: undefined }
+            : l,
+        );
       }
     } catch (err) {
       lastErrorMsg = err instanceof Error ? err.message : 'Lỗi đồng bộ';
@@ -725,6 +957,7 @@ export async function syncWithGoogleAppsScript(
     const remoteStudents = normalizeStudents(payload.students);
     const remoteTasks = normalizeTasks(payload.tasks);
     const remoteSubs = normalizeSubmissions(payload.submissions);
+    const remoteClassLogs = normalizeClassLogs(payload.classLogs);
 
     const pendingDeletedTaskIds = new Set(
       workingQueue.filter((q) => q.action === 'deleteTask').map((q) => q.dedupeKey),
@@ -733,11 +966,24 @@ export async function syncWithGoogleAppsScript(
       workingQueue.some((q) => q.action === 'saveTask' && q.dedupeKey === t.taskId),
     );
 
+    const pendingDeletedLogIds = new Set(
+      workingQueue.filter((q) => q.action === 'deleteClassLog').map((q) => q.dedupeKey),
+    );
+    const pendingSavedLogs = workingClassLogs.filter((l) =>
+      workingQueue.some((q) => q.action === 'saveClassLog' && q.dedupeKey === l.logId),
+    );
+
     // Preserve local tasks + merge remote tasks (only excluding tasks explicitly queued for deletion)
     const mergedTasks = deduplicateTasks([
       ...currentState.tasks.filter((t) => !pendingDeletedTaskIds.has(t.taskId)),
       ...remoteTasks.filter((t) => !pendingDeletedTaskIds.has(t.taskId)),
       ...pendingSavedTasks,
+    ]);
+
+    const mergedClassLogs = deduplicateClassLogs([
+      ...workingClassLogs.filter((l) => !pendingDeletedLogIds.has(l.logId)),
+      ...remoteClassLogs.filter((l) => !pendingDeletedLogIds.has(l.logId)),
+      ...pendingSavedLogs,
     ]);
 
     // CRITICAL FIX: Merge remoteSubs WITH ALL workingSubmissions (both pending & synced)
@@ -752,6 +998,7 @@ export async function syncWithGoogleAppsScript(
           : currentState.students,
       tasks: mergedTasks,
       submissions: mergedSubmissions,
+      classLogs: mergedClassLogs,
       pendingQueue: workingQueue,
       lastSyncedAt: new Date().toISOString(),
     };
