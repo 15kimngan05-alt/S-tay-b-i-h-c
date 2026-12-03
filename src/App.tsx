@@ -17,8 +17,10 @@ import {
   deleteClassLogWithSync,
   deleteTaskWithSync,
   fetchByDateFromGas,
+  filterTasksByDeleted,
   getSavedStudentId,
   loadLocalState,
+  normalizeTaskId,
   saveClassLogWithSync,
   saveLocalState,
   saveStudentsWithSync,
@@ -52,7 +54,7 @@ export default function App() {
 
   const [syncing, setSyncing] = useState(false);
   const [isOnline, setIsOnline] = useState<boolean>(() =>
-    typeof navigator !== 'undefined' ? navigator.onLine : true,
+    typeof navigator !== 'undefined' ? navigator.onLine !== false : true,
   );
   const [syncNotice, setSyncNotice] = useState<{ type: 'info' | 'warn'; text: string } | null>(null);
 
@@ -69,24 +71,32 @@ export default function App() {
   const dataRef = useRef(data);
   dataRef.current = data;
 
-  const handleSync = useCallback(async (silent = false) => {
-    setSyncing(true);
-    try {
-      const { nextState, result } = await syncWithGoogleAppsScript(dataRef.current);
-      setData(nextState);
-      if (!silent || !result.ok) {
-        setSyncNotice({
-          type: result.ok ? 'info' : 'warn',
-          text: result.message,
-        });
-        if (result.ok) {
-          window.setTimeout(() => setSyncNotice(null), 4500);
-        }
-      }
-    } finally {
-      setSyncing(false);
-    }
+  const commitData = useCallback((nextState: AppDataState) => {
+    dataRef.current = nextState;
+    setData(nextState);
   }, []);
+
+  const handleSync = useCallback(
+    async (silent = false) => {
+      setSyncing(true);
+      try {
+        const { nextState, result } = await syncWithGoogleAppsScript(() => dataRef.current);
+        commitData(nextState);
+        if (!silent || !result.ok) {
+          setSyncNotice({
+            type: result.ok ? 'info' : 'warn',
+            text: result.message,
+          });
+          if (result.ok) {
+            window.setTimeout(() => setSyncNotice(null), 4500);
+          }
+        }
+      } finally {
+        setSyncing(false);
+      }
+    },
+    [commitData],
+  );
 
   // Initial sync + auto-sync when browser reconnects
   useEffect(() => {
@@ -112,26 +122,60 @@ export default function App() {
     };
   }, [handleSync]);
 
-  // Background refresh for selected date when switching dates (merge-only, never wipes local records)
+  // Background refresh for selected date when switching dates (respects deletedTaskIds, never wipes submissions)
   useEffect(() => {
     let active = true;
     if (!isOnline) return;
     fetchByDateFromGas(selectedDate).then((fetched) => {
       if (!active || !fetched) return;
-      if (
-        fetched.tasks.length === 0 &&
-        fetched.submissions.length === 0 &&
-        fetched.classLogs.length === 0
-      ) {
-        return;
-      }
       setData((prev) => {
+        const pendingSaveIdsLower = new Set(
+          prev.pendingQueue
+            .filter((q) => q.action === 'saveTask')
+            .map((q) => normalizeTaskId(q.dedupeKey).toLowerCase())
+            .filter(Boolean),
+        );
+        const pendingDeleteIdsLower = new Set(
+          prev.pendingQueue
+            .filter((q) => q.action === 'deleteTask')
+            .map((q) => normalizeTaskId(q.dedupeKey).toLowerCase())
+            .filter(Boolean),
+        );
+
+        const combinedDeletedIds = Array.from(
+          new Set([
+            ...(prev.deletedTaskIds || []),
+            ...(fetched.deletedTaskIds || []),
+            ...Array.from(pendingDeleteIdsLower),
+          ]),
+        ).filter((id) => !pendingSaveIdsLower.has(normalizeTaskId(id).toLowerCase()));
+
+        const pendingDateTasks = prev.tasks.filter(
+          (t) =>
+            t.date === selectedDate &&
+            pendingSaveIdsLower.has(normalizeTaskId(t.taskId).toLowerCase()),
+        );
+        const otherDateTasks = prev.tasks.filter((t) => t.date !== selectedDate);
+
+        // If we have synced before or server returned tasks for selectedDate, trust server tasks for this date
+        const shouldReplaceDateTasks = prev.lastSyncedAt !== null || fetched.tasks.length > 0;
+        const nextTasks = filterTasksByDeleted(
+          deduplicateTasks(
+            shouldReplaceDateTasks
+              ? [...otherDateTasks, ...fetched.tasks, ...pendingDateTasks]
+              : [...prev.tasks, ...fetched.tasks],
+          ),
+          combinedDeletedIds,
+        );
+
         const next: AppDataState = {
           ...prev,
-          tasks: deduplicateTasks([...prev.tasks, ...fetched.tasks]),
+          tasks: nextTasks,
+          deletedTaskIds: combinedDeletedIds,
           submissions: deduplicateSubmissions([...prev.submissions, ...fetched.submissions]),
           classLogs: deduplicateClassLogs([...(prev.classLogs || []), ...fetched.classLogs]),
         };
+        dataRef.current = next;
         saveLocalState(next);
         return next;
       });
@@ -146,37 +190,92 @@ export default function App() {
     setSavedStudentId(studentId);
   };
 
-  const handleSaveTask = async (task: StudyTask) => {
+  const handleSaveTask = async (
+    task: StudyTask,
+  ): Promise<{ synced: boolean; error?: string }> => {
     const res = await saveTaskWithSync(dataRef.current, task);
-    setData(res.nextState);
-    if (!res.synced && res.error) {
-      setSyncNotice({ type: 'warn', text: res.error });
+    commitData(res.nextState);
+    if (res.synced) {
+      setSyncNotice({
+        type: 'info',
+        text: `Đã lưu nhiệm vụ "${task.subject} — ${task.lessonTitle}" lên Google Sheets.`,
+      });
+      window.setTimeout(() => setSyncNotice(null), 4000);
+    } else if (res.error) {
+      setSyncNotice({
+        type: 'warn',
+        text: `Chưa lưu được lên Google Sheets (đã giữ nháp trên máy): ${res.error}`,
+      });
     }
+    return { synced: res.synced, error: res.error };
   };
 
   const handleCopyTasks = async (clones: StudyTask[]) => {
     let current = dataRef.current;
+    let failedCount = 0;
+    let lastError = '';
     for (const clone of clones) {
       const res = await saveTaskWithSync(current, clone);
       current = res.nextState;
+      if (!res.synced) {
+        failedCount++;
+        if (res.error) lastError = res.error;
+      }
     }
-    setData(current);
-  };
-
-  const handleDeleteTask = async (task: StudyTask) => {
-    const res = await deleteTaskWithSync(dataRef.current, task);
-    setData(res.nextState);
-  };
-
-  const handleSaveStudents = async (students: Student[], className: string) => {
-    const res = await saveStudentsWithSync(dataRef.current, students, className);
-    setData(res.nextState);
-    if (!res.synced && res.error) {
-      setSyncNotice({ type: 'warn', text: res.error });
-    } else {
-      setSyncNotice({ type: 'info', text: 'Đã lưu danh sách 44 học sinh lên Google Sheets.' });
+    commitData(current);
+    if (failedCount === 0) {
+      setSyncNotice({
+        type: 'info',
+        text: `Đã sao chép và lưu ${clones.length} nhiệm vụ lên Google Sheets.`,
+      });
       window.setTimeout(() => setSyncNotice(null), 4000);
+    } else {
+      setSyncNotice({
+        type: 'warn',
+        text: `Đã tạo ${clones.length} nhiệm vụ trên máy, còn ${failedCount} nhiệm vụ chưa đồng bộ (${lastError || 'lỗi kết nối'}).`,
+      });
     }
+  };
+
+  const handleDeleteTask = async (
+    task: StudyTask,
+  ): Promise<{ synced: boolean; error?: string }> => {
+    const res = await deleteTaskWithSync(dataRef.current, task);
+    commitData(res.nextState);
+    if (res.synced) {
+      setSyncNotice({
+        type: 'info',
+        text: `Đã xóa nhiệm vụ "${task.subject} — ${task.lessonTitle}" khỏi Google Sheets.`,
+      });
+      window.setTimeout(() => setSyncNotice(null), 4000);
+    } else {
+      setSyncNotice({
+        type: 'warn',
+        text: `Đã xóa trên máy, chưa xóa được trên Google Sheets (${res.error || 'lỗi kết nối'}). Hệ thống sẽ tự đồng bộ xóa khi có mạng.`,
+      });
+    }
+    return { synced: res.synced, error: res.error };
+  };
+
+  const handleSaveStudents = async (
+    students: Student[],
+    className: string,
+  ): Promise<{ synced: boolean; error?: string }> => {
+    const res = await saveStudentsWithSync(dataRef.current, students, className);
+    commitData(res.nextState);
+    if (!res.synced) {
+      setSyncNotice({
+        type: 'warn',
+        text: `Chưa lưu được danh sách học sinh lên Google Sheets (đã giữ bản nháp trên máy): ${res.error || 'Lỗi kết nối'}`,
+      });
+    } else {
+      setSyncNotice({
+        type: 'info',
+        text: `Đã lưu danh sách ${res.nextState.students.length} học sinh lên Google Sheets (sheet DanhSach44HS).`,
+      });
+      window.setTimeout(() => setSyncNotice(null), 4500);
+    }
+    return { synced: res.synced, error: res.error };
   };
 
   const handleSubmitWork = async (
@@ -184,7 +283,7 @@ export default function App() {
     media?: EncodedMedia | null,
   ) => {
     const res = await submitWorkWithSync(dataRef.current, submission, media);
-    setData(res.nextState);
+    commitData(res.nextState);
     if (!res.synced && res.error) {
       setSyncNotice({ type: 'warn', text: res.error });
     }
@@ -193,7 +292,7 @@ export default function App() {
 
   const handleSaveClassLog = async (log: ClassLessonLog) => {
     const res = await saveClassLogWithSync(dataRef.current, log);
-    setData(res.nextState);
+    commitData(res.nextState);
     if (!res.synced && res.error) {
       setSyncNotice({ type: 'warn', text: res.error });
     }
@@ -202,7 +301,7 @@ export default function App() {
 
   const handleDeleteClassLog = async (log: ClassLessonLog) => {
     const res = await deleteClassLogWithSync(dataRef.current, log);
-    setData(res.nextState);
+    commitData(res.nextState);
     if (!res.synced && res.error) {
       setSyncNotice({ type: 'warn', text: res.error });
     }
@@ -242,7 +341,7 @@ export default function App() {
 
   const handleClearBeforeDate = async (cutoffDate: string, includeTasks: boolean) => {
     const res = await clearSubmissionsBeforeDate(dataRef.current, cutoffDate, includeTasks);
-    setData(res.nextState);
+    commitData(res.nextState);
     return {
       removedSubmissions: res.removedSubmissions,
       removedTasks: res.removedTasks,

@@ -68,7 +68,15 @@ export function createDefaultStudents(): Student[] {
   return SAMPLE_STUDENT_NAMES.slice(0, FIXED_CLASS_SIZE).map((name, index) => {
     const stt = index + 1;
     const id = `HS${String(stt).padStart(2, '0')}`;
-    return { id, stt, name };
+    return {
+      id,
+      stt,
+      studentCode: id,
+      studentName: name,
+      name,
+      groupName: '',
+      note: '',
+    };
   });
 }
 

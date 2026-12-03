@@ -5,9 +5,12 @@ export type LessonProgressStatus = 'completed' | 'in_progress' | 'needs_review';
 export type SubmissionType = 'mindmap' | 'image' | 'audio' | 'video';
 
 export interface Student {
-  id: string; // e.g., "HS01" .. "HS44"
-  stt: number; // 1 .. 44
-  name: string;
+  id: string; // e.g., "HS01" .. "HS44" or studentCode
+  stt: number; // 1 .. N
+  studentCode: string; // Mã học sinh chuẩn hóa (VD: HS01, 10A1-01)
+  studentName: string; // Họ tên chuẩn hóa
+  name: string; // Alias tương thích giao diện (= studentName)
+  groupName?: string; // Tổ / Nhóm
   note?: string;
 }
 
@@ -145,7 +148,9 @@ export interface PendingSyncItem {
 export interface AppDataState {
   className: string;
   students: Student[];
+  studentsUpdatedAt?: string | null;
   tasks: StudyTask[];
+  deletedTaskIds: string[];
   submissions: Submission[];
   classLogs: ClassLessonLog[];
   pendingQueue: PendingSyncItem[];

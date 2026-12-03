@@ -1,7 +1,6 @@
 import {
   createDefaultStudents,
   createSampleTasks,
-  FIXED_CLASS_SIZE,
   getTodayIsoDate,
 } from '../data/defaultStudents';
 import {
@@ -21,6 +20,7 @@ import {
   removeLocalMediaBlob,
   saveLocalMediaBlob,
 } from '../utils/media';
+import { stripVietnameseTones } from '../utils/vietnamese';
 
 export const GAS_WEB_APP_URL =
   'https://script.google.com/macros/s/AKfycbyac0eyWGMFPXwkBa4_jjVVImCgRqJWmnjZLcZ3Cx4umn8a97WKJN7duErqG1_r9N7y/exec';
@@ -93,25 +93,285 @@ function normalizeBranches(raw: unknown): MindmapBranch[] {
     .filter((x): x is MindmapBranch => x !== null);
 }
 
-function normalizeStudents(raw: unknown): Student[] {
+export function normalizeTaskId(raw: unknown): string {
+  return String(raw ?? '').trim();
+}
+
+function normalizeDeletedIds(raw: unknown): string[] {
+  const parsed = safeParseJson<unknown>(raw, []);
+  if (!Array.isArray(parsed)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of parsed) {
+    const clean = normalizeTaskId(item);
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push(clean);
+    }
+  }
+  return out.slice(-500);
+}
+
+export function normalizeStudentsList(raw: unknown): Student[] {
   const parsed = safeParseJson<unknown>(raw, []);
   if (!Array.isArray(parsed) || parsed.length === 0) return [];
   return parsed
-    .slice(0, FIXED_CLASS_SIZE)
-    .map((item, idx) => {
+    .slice(0, 200)
+    .map((item, idx): Student | null => {
+      const fallbackStt = idx + 1;
+      const defaultCode = `HS${String(fallbackStt).padStart(2, '0')}`;
       if (typeof item === 'string') {
-        const stt = idx + 1;
-        return { id: `HS${String(stt).padStart(2, '0')}`, stt, name: item.trim() };
+        const cleanName = item.trim();
+        if (!cleanName) return null;
+        return {
+          id: defaultCode,
+          stt: fallbackStt,
+          studentCode: defaultCode,
+          studentName: cleanName,
+          name: cleanName,
+          groupName: '',
+          note: '',
+        };
       }
       if (!item || typeof item !== 'object') return null;
       const obj = item as Record<string, unknown>;
-      const stt = Number(obj.stt) || idx + 1;
-      const id = String(obj.id || obj.studentId || `HS${String(stt).padStart(2, '0')}`);
-      const name = String(obj.name || obj.studentName || `Học sinh ${stt}`).trim();
-      const note = obj.note ? String(obj.note) : undefined;
-      return { id, stt, name, note };
+      const rawStt = Number(obj.stt ?? obj.STT ?? obj.soThuTu ?? obj.index);
+      const stt = Number.isFinite(rawStt) && rawStt > 0 ? Math.floor(rawStt) : fallbackStt;
+      const fallbackCodeByStt = `HS${String(stt).padStart(2, '0')}`;
+      const studentCode = String(
+        obj.studentCode ??
+          obj.code ??
+          obj.maHS ??
+          obj.maHocSinh ??
+          obj.ma ??
+          obj.studentId ??
+          obj.id ??
+          fallbackCodeByStt,
+      ).trim();
+      const studentName = String(
+        obj.studentName ??
+          obj.name ??
+          obj.hoTen ??
+          obj.hoVaTen ??
+          obj.tenHS ??
+          obj.fullName ??
+          `Học sinh ${stt}`,
+      ).trim();
+      const groupName = String(
+        obj.groupName ?? obj.group ?? obj.to ?? obj.nhom ?? obj.team ?? '',
+      ).trim();
+      const note = String(obj.note ?? obj.ghiChu ?? obj.remark ?? obj.remarks ?? '').trim();
+      const id = String(obj.id ?? obj.studentId ?? studentCode ?? fallbackCodeByStt).trim();
+
+      return {
+        id: id || fallbackCodeByStt,
+        stt,
+        studentCode: studentCode || fallbackCodeByStt,
+        studentName: studentName || `Học sinh ${stt}`,
+        name: studentName || `Học sinh ${stt}`,
+        groupName,
+        note,
+      };
     })
     .filter((x): x is Student => x !== null);
+}
+
+/**
+ * Hỗ trợ nhập danh sách học sinh từ nhiều định dạng (từng dòng họ tên, hoặc bảng Excel/Google Sheets/CSV)
+ * với tên cột linh hoạt: stt, code/maHS/studentCode, name/hoTen/studentName, group/to/groupName, note/ghiChu.
+ */
+export function parseStudentsBulkInput(rawText: string): {
+  students: Student[];
+  detectedFormat: 'table' | 'lines';
+} {
+  const rawLines = rawText
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  if (rawLines.length === 0) {
+    return { students: [], detectedFormat: 'lines' };
+  }
+
+  const hasTabOrPipeOrSemi = rawLines.some(
+    (l) => l.includes('\t') || l.includes('|') || l.includes(';'),
+  );
+  const commaRowsCount = rawLines.filter((l) => l.split(',').length >= 2).length;
+  const isTable = hasTabOrPipeOrSemi || commaRowsCount >= Math.max(2, Math.floor(rawLines.length * 0.6));
+
+  if (!isTable) {
+    const students: Student[] = [];
+    rawLines.forEach((line) => {
+      const cleanName = line.replace(/^\s*\d+[.):\-\s]+/, '').trim();
+      if (!cleanName) return;
+      const stt = students.length + 1;
+      const code = `HS${String(stt).padStart(2, '0')}`;
+      students.push({
+        id: code,
+        stt,
+        studentCode: code,
+        studentName: cleanName,
+        name: cleanName,
+        groupName: '',
+        note: '',
+      });
+    });
+    return { students, detectedFormat: 'lines' };
+  }
+
+  const delimiter = rawLines.some((l) => l.includes('\t'))
+    ? '\t'
+    : rawLines.some((l) => l.includes('|'))
+      ? '|'
+      : rawLines.some((l) => l.includes(';'))
+        ? ';'
+        : ',';
+
+  const rows = rawLines.map((l) => l.split(delimiter).map((cell) => cell.trim()));
+
+  const mapHeaderField = (
+    headerCell: string,
+  ): 'stt' | 'studentCode' | 'studentName' | 'groupName' | 'note' | null => {
+    const key = stripVietnameseTones(headerCell).replace(/[^a-z0-9]/g, '');
+    if (!key) return null;
+    if (key === 'stt' || key === 'tt' || key === 'sothutu' || key === 'index') return 'stt';
+    if (
+      key === 'code' ||
+      key === 'mahs' ||
+      key === 'mahocsinh' ||
+      key === 'studentcode' ||
+      key === 'studentid' ||
+      key === 'ma'
+    ) {
+      return 'studentCode';
+    }
+    if (
+      key === 'name' ||
+      key === 'hoten' ||
+      key === 'hovaten' ||
+      key === 'tenhs' ||
+      key === 'tenhocsinh' ||
+      key === 'studentname' ||
+      key === 'fullname'
+    ) {
+      return 'studentName';
+    }
+    if (key === 'group' || key === 'groupname' || key === 'to' || key === 'nhom' || key === 'team') {
+      return 'groupName';
+    }
+    if (key === 'note' || key === 'ghichu' || key === 'remark' || key === 'remarks') {
+      return 'note';
+    }
+    return null;
+  };
+
+  const firstRowMapped = rows[0].map(mapHeaderField);
+  const headerMatches = firstRowMapped.filter((x) => x !== null).length;
+  const hasHeader = headerMatches >= 2 || (headerMatches >= 1 && firstRowMapped.includes('studentName'));
+
+  const dataRows = hasHeader ? rows.slice(1) : rows;
+  const students: Student[] = [];
+
+  for (const cells of dataRows) {
+    if (cells.every((c) => !c)) continue;
+    const nextStt = students.length + 1;
+    const defaultCode = `HS${String(nextStt).padStart(2, '0')}`;
+
+    if (hasHeader) {
+      const draft: Record<string, string> = {};
+      firstRowMapped.forEach((field, colIdx) => {
+        if (field && cells[colIdx] !== undefined) {
+          draft[field] = cells[colIdx];
+        }
+      });
+      const sttNum = Number(draft.stt) || nextStt;
+      const code = (draft.studentCode || `HS${String(sttNum).padStart(2, '0')}`).trim();
+      const name = (draft.studentName || '').trim();
+      if (!name) continue;
+      students.push({
+        id: code,
+        stt: sttNum,
+        studentCode: code,
+        studentName: name,
+        name,
+        groupName: (draft.groupName || '').trim(),
+        note: (draft.note || '').trim(),
+      });
+    } else {
+      // Heuristic column mapping without header:
+      // 2 cols: [code/stt, name] or [name, group/note]
+      // 3 cols: [stt/code, name, group] or [code, name, note]
+      // 4+ cols: [stt, code, name, group, note] or [code, name, group, note]
+      let sttNum = nextStt;
+      let code = defaultCode;
+      let name = '';
+      let group = '';
+      let note = '';
+
+      if (cells.length === 1) {
+        name = cells[0].replace(/^\s*\d+[.):\-\s]+/, '').trim();
+      } else if (cells.length === 2) {
+        if (/^\d+$/.test(cells[0])) {
+          sttNum = Number(cells[0]) || nextStt;
+          code = `HS${String(sttNum).padStart(2, '0')}`;
+          name = cells[1];
+        } else if (/^[A-Za-z0-9_-]{2,15}$/.test(cells[0]) && /\s/.test(cells[1])) {
+          code = cells[0];
+          name = cells[1];
+        } else {
+          name = cells[0];
+          group = cells[1];
+        }
+      } else if (cells.length === 3) {
+        if (/^\d+$/.test(cells[0])) {
+          sttNum = Number(cells[0]) || nextStt;
+          code = `HS${String(sttNum).padStart(2, '0')}`;
+          name = cells[1];
+          group = cells[2];
+        } else {
+          code = cells[0] || defaultCode;
+          name = cells[1];
+          group = cells[2];
+        }
+      } else {
+        if (/^\d+$/.test(cells[0])) {
+          sttNum = Number(cells[0]) || nextStt;
+          if (cells.length >= 5 || /^[A-Za-z0-9_-]{2,15}$/.test(cells[1])) {
+            code = cells[1] || `HS${String(sttNum).padStart(2, '0')}`;
+            name = cells[2] || '';
+            group = cells[3] || '';
+            note = cells[4] || '';
+          } else {
+            code = `HS${String(sttNum).padStart(2, '0')}`;
+            name = cells[1] || '';
+            group = cells[2] || '';
+            note = cells[3] || '';
+          }
+        } else {
+          code = cells[0] || defaultCode;
+          name = cells[1] || '';
+          group = cells[2] || '';
+          note = cells[3] || '';
+        }
+      }
+
+      const cleanName = name.trim();
+      if (!cleanName) continue;
+      students.push({
+        id: code.trim() || defaultCode,
+        stt: sttNum,
+        studentCode: code.trim() || defaultCode,
+        studentName: cleanName,
+        name: cleanName,
+        groupName: group.trim(),
+        note: note.trim(),
+      });
+    }
+  }
+
+  return { students, detectedFormat: 'table' };
 }
 
 function normalizeTasks(raw: unknown): StudyTask[] {
@@ -124,7 +384,7 @@ function normalizeTasks(raw: unknown): StudyTask[] {
       const date = normalizeIsoDate(obj.date);
       const subject = String(obj.subject || '').trim();
       if (!date || !subject) return null;
-      const taskId = String(obj.taskId || `task_${date}_${subject}`);
+      const taskId = normalizeTaskId(obj.taskId ?? obj.id) || `task_${date}_${subject}`;
       return {
         taskId,
         date,
@@ -237,28 +497,49 @@ function normalizeClassLogs(raw: unknown, preserveLocalStatus = false): ClassLes
 
 async function fetchGasJson(url: string, init?: RequestInit): Promise<Record<string, unknown>> {
   const controller = new AbortController();
-  const timeoutId = window.setTimeout(() => controller.abort(), 22000);
+  const timeoutId = window.setTimeout(() => controller.abort(), 25000);
   try {
     const res = await fetch(url, {
       ...init,
       redirect: 'follow',
       signal: controller.signal,
     });
+    if (!res.ok) {
+      throw new Error(`Lỗi kết nối Google Apps Script (HTTP ${res.status}).`);
+    }
     const text = await res.text();
     const trimmed = text.trim();
     if (!trimmed) {
-      return { ok: res.ok };
+      throw new Error(
+        'Google Apps Script trả về phản hồi rỗng (chưa xác nhận lưu thành công).',
+      );
     }
     if (trimmed.startsWith('<') || trimmed.startsWith('<!DOCTYPE')) {
       throw new Error(
-        'Google Apps Script trả về trang HTML (kiểm tra quyền truy cập "Bất kỳ ai / Anyone" khi triển khai Web App).',
+        'Google Apps Script trả về trang HTML (vui lòng kiểm tra URL /exec và quyền truy cập Web App "Bất kỳ ai / Anyone").',
       );
     }
-    const parsed = JSON.parse(trimmed) as Record<string, unknown>;
-    if (parsed.ok === false || parsed.status === 'error') {
-      throw new Error(String(parsed.error || parsed.message || 'Lỗi từ Google Apps Script'));
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = JSON.parse(trimmed) as Record<string, unknown>;
+    } catch {
+      throw new Error('Phản hồi từ Google Apps Script không đúng định dạng JSON.');
+    }
+    if (parsed.ok !== true) {
+      throw new Error(
+        String(
+          parsed.error ||
+            parsed.message ||
+            'Google Apps Script không xác nhận thành công (ok !== true).',
+        ),
+      );
     }
     return parsed;
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw new Error('Quá thời gian chờ phản hồi từ Google Apps Script (timeout).');
+    }
+    throw err;
   } finally {
     window.clearTimeout(timeoutId);
   }
@@ -275,16 +556,25 @@ async function postGas(payload: Record<string, unknown>): Promise<Record<string,
   });
 }
 
+export function filterTasksByDeleted(tasks: StudyTask[], deletedTaskIds: string[]): StudyTask[] {
+  const deletedSet = new Set(deletedTaskIds.map((id) => normalizeTaskId(id).toLowerCase()).filter(Boolean));
+  return tasks.filter((t) => {
+    const cleanId = normalizeTaskId(t.taskId).toLowerCase();
+    return Boolean(cleanId) && !deletedSet.has(cleanId);
+  });
+}
+
 export function loadLocalState(): AppDataState {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<AppDataState>;
+      const normalizedStudents = normalizeStudentsList(parsed.students);
       const students =
-        Array.isArray(parsed.students) && parsed.students.length === FIXED_CLASS_SIZE
-          ? parsed.students
-          : createDefaultStudents();
-      const tasks = Array.isArray(parsed.tasks) ? parsed.tasks : createSampleTasks();
+        normalizedStudents.length > 0 ? normalizedStudents : createDefaultStudents();
+      const deletedTaskIds = normalizeDeletedIds(parsed.deletedTaskIds);
+      const rawTasks = Array.isArray(parsed.tasks) ? normalizeTasks(parsed.tasks) : createSampleTasks();
+      const tasks = filterTasksByDeleted(rawTasks, deletedTaskIds);
       const submissions = Array.isArray(parsed.submissions) ? parsed.submissions : [];
       const classLogs = Array.isArray(parsed.classLogs)
         ? normalizeClassLogs(parsed.classLogs, true)
@@ -293,7 +583,9 @@ export function loadLocalState(): AppDataState {
       return {
         className: parsed.className || 'Lớp chủ nhiệm · Sĩ số 44',
         students,
+        studentsUpdatedAt: parsed.studentsUpdatedAt || null,
         tasks,
+        deletedTaskIds,
         submissions: deduplicateSubmissions(submissions),
         classLogs: deduplicateClassLogs(classLogs),
         pendingQueue,
@@ -307,7 +599,9 @@ export function loadLocalState(): AppDataState {
   return {
     className: 'Lớp chủ nhiệm · Sĩ số 44',
     students: createDefaultStudents(),
+    studentsUpdatedAt: null,
     tasks: createSampleTasks(getTodayIsoDate()),
+    deletedTaskIds: [],
     submissions: [],
     classLogs: [],
     pendingQueue: [],
@@ -317,9 +611,13 @@ export function loadLocalState(): AppDataState {
 
 export function saveLocalState(state: AppDataState): void {
   try {
+    const deletedTaskIds = normalizeDeletedIds(state.deletedTaskIds || []);
     const sanitized: AppDataState = {
       ...state,
-      submissions: deduplicateSubmissions(state.submissions),
+      students: normalizeStudentsList(state.students),
+      deletedTaskIds,
+      tasks: deduplicateTasks(filterTasksByDeleted(state.tasks || [], deletedTaskIds)),
+      submissions: deduplicateSubmissions(state.submissions || []),
       classLogs: deduplicateClassLogs(state.classLogs || []),
     };
     localStorage.setItem(STORAGE_KEY, JSON.stringify(sanitized));
@@ -388,10 +686,13 @@ export function deduplicateSubmissions(list: Submission[]): Submission[] {
 export function deduplicateTasks(list: StudyTask[]): StudyTask[] {
   const byId = new Map<string, StudyTask>();
   for (const t of list) {
-    if (!t.taskId) continue;
-    const existing = byId.get(t.taskId);
+    const cleanId = normalizeTaskId(t.taskId);
+    if (!cleanId) continue;
+    const key = cleanId.toLowerCase();
+    const normalizedTask: StudyTask = { ...t, taskId: cleanId };
+    const existing = byId.get(key);
     if (!existing || new Date(t.updatedAt).getTime() >= new Date(existing.updatedAt).getTime()) {
-      byId.set(t.taskId, t);
+      byId.set(key, normalizedTask);
     }
   }
   return Array.from(byId.values());
@@ -437,15 +738,31 @@ export async function saveStudentsWithSync(
   students: Student[],
   className: string,
 ): Promise<{ nextState: AppDataState; synced: boolean; error?: string }> {
-  const normalized = students.slice(0, FIXED_CLASS_SIZE).map((s, idx) => ({
-    ...s,
-    stt: idx + 1,
-    id: s.id || `HS${String(idx + 1).padStart(2, '0')}`,
-  }));
+  const normalized = normalizeStudentsList(students).map((s, idx) => {
+    const stt = idx + 1;
+    const defaultCode = `HS${String(stt).padStart(2, '0')}`;
+    const studentCode = (s.studentCode || s.id || defaultCode).trim();
+    const studentName = (s.studentName || s.name || `Học sinh ${stt}`).trim();
+    const id = (s.id || studentCode || defaultCode).trim();
+    return {
+      ...s,
+      id,
+      stt,
+      studentCode,
+      studentName,
+      name: studentName,
+      groupName: (s.groupName || '').trim(),
+      note: (s.note || '').trim(),
+    };
+  });
+
+  const updatedAt = new Date().toISOString();
+  const cleanClassName = className.trim() || 'Lớp chủ nhiệm · Sĩ số 44';
 
   const payload = {
     action: 'saveStudents',
-    className,
+    className: cleanClassName,
+    updatedAt,
     students: normalized,
   };
 
@@ -453,7 +770,7 @@ export async function saveStudentsWithSync(
   let error: string | undefined;
   let pendingQueue = currentState.pendingQueue;
 
-  if (typeof navigator === 'undefined' || navigator.onLine) {
+  if (typeof navigator === 'undefined' || navigator.onLine !== false) {
     try {
       await postGas(payload);
       synced = true;
@@ -462,7 +779,7 @@ export async function saveStudentsWithSync(
       error = err instanceof Error ? err.message : 'Chưa kết nối được Google Apps Script';
     }
   } else {
-    error = 'Đang ngoại tuyến, đã lưu tạm trên thiết bị';
+    error = 'Đang ngoại tuyến, đã lưu bản nháp danh sách học sinh trên thiết bị';
   }
 
   if (!synced) {
@@ -471,7 +788,7 @@ export async function saveStudentsWithSync(
       action: 'saveStudents',
       dedupeKey: 'students',
       payload,
-      createdAt: new Date().toISOString(),
+      createdAt: updatedAt,
       attempts: 1,
       lastError: error,
     });
@@ -479,8 +796,9 @@ export async function saveStudentsWithSync(
 
   const nextState: AppDataState = {
     ...currentState,
-    className,
+    className: cleanClassName,
     students: normalized,
+    studentsUpdatedAt: updatedAt,
     pendingQueue,
     lastSyncedAt: synced ? new Date().toISOString() : currentState.lastSyncedAt,
   };
@@ -492,35 +810,67 @@ export async function saveTaskWithSync(
   currentState: AppDataState,
   task: StudyTask,
 ): Promise<{ nextState: AppDataState; synced: boolean; error?: string }> {
-  const tasks = deduplicateTasks([...currentState.tasks.filter((t) => t.taskId !== task.taskId), task]);
+  const cleanTaskId =
+    normalizeTaskId(task.taskId) || `task_${task.date}_${Date.now().toString(36)}`;
+  const cleanTask: StudyTask = {
+    ...task,
+    taskId: cleanTaskId,
+    subject: task.subject.trim(),
+    lessonTitle: task.lessonTitle.trim(),
+    focusContent: task.focusContent.trim(),
+    deadline: task.deadline ? task.deadline.trim() : '',
+    updatedAt: task.updatedAt || new Date().toISOString(),
+  };
+
+  // Un-delete if teacher explicitly saves a task with the same taskId again
+  const deletedTaskIds = (currentState.deletedTaskIds || []).filter(
+    (id) => normalizeTaskId(id).toLowerCase() !== cleanTaskId.toLowerCase(),
+  );
+
+  const tasks = deduplicateTasks([
+    ...currentState.tasks.filter(
+      (t) => normalizeTaskId(t.taskId).toLowerCase() !== cleanTaskId.toLowerCase(),
+    ),
+    cleanTask,
+  ]);
   const payload = {
     action: 'saveTask',
-    ...task,
+    ...cleanTask,
   };
 
   let synced = false;
   let error: string | undefined;
   let pendingQueue = currentState.pendingQueue.filter(
-    (q) => !(q.action === 'deleteTask' && q.dedupeKey === task.taskId),
+    (q) =>
+      !(
+        q.action === 'deleteTask' &&
+        normalizeTaskId(q.dedupeKey).toLowerCase() === cleanTaskId.toLowerCase()
+      ),
   );
 
-  if (typeof navigator === 'undefined' || navigator.onLine) {
+  if (typeof navigator === 'undefined' || navigator.onLine !== false) {
     try {
       await postGas(payload);
       synced = true;
-      pendingQueue = pendingQueue.filter((q) => !(q.action === 'saveTask' && q.dedupeKey === task.taskId));
+      pendingQueue = pendingQueue.filter(
+        (q) =>
+          !(
+            q.action === 'saveTask' &&
+            normalizeTaskId(q.dedupeKey).toLowerCase() === cleanTaskId.toLowerCase()
+          ),
+      );
     } catch (err) {
       error = err instanceof Error ? err.message : 'Chưa kết nối được Google Apps Script';
     }
   } else {
-    error = 'Đang ngoại tuyến, đã lưu tạm nhiệm vụ';
+    error = 'Đang ngoại tuyến, đã lưu bản nháp nhiệm vụ trên thiết bị';
   }
 
   if (!synced) {
     pendingQueue = upsertPendingItem(pendingQueue, {
-      queueId: `q_task_${task.taskId}_${Date.now()}`,
+      queueId: `q_task_${cleanTaskId}_${Date.now()}`,
       action: 'saveTask',
-      dedupeKey: task.taskId,
+      dedupeKey: cleanTaskId,
       payload,
       createdAt: new Date().toISOString(),
       attempts: 1,
@@ -531,6 +881,7 @@ export async function saveTaskWithSync(
   const nextState: AppDataState = {
     ...currentState,
     tasks,
+    deletedTaskIds,
     pendingQueue,
     lastSyncedAt: synced ? new Date().toISOString() : currentState.lastSyncedAt,
   };
@@ -542,10 +893,22 @@ export async function deleteTaskWithSync(
   currentState: AppDataState,
   task: StudyTask,
 ): Promise<{ nextState: AppDataState; synced: boolean; error?: string }> {
-  const tasks = currentState.tasks.filter((t) => t.taskId !== task.taskId);
+  const rawRecord = task as unknown as Record<string, unknown>;
+  const cleanTaskId = normalizeTaskId(task.taskId || rawRecord.id);
+  const cleanIdLower = cleanTaskId.toLowerCase();
+
+  const deletedTaskIds = normalizeDeletedIds([
+    ...(currentState.deletedTaskIds || []),
+    cleanTaskId,
+  ]);
+
+  const tasks = currentState.tasks.filter(
+    (t) => normalizeTaskId(t.taskId).toLowerCase() !== cleanIdLower,
+  );
   const payload = {
     action: 'deleteTask',
-    taskId: task.taskId,
+    taskId: cleanTaskId,
+    id: cleanTaskId,
     date: task.date,
     subject: task.subject,
   };
@@ -553,26 +916,36 @@ export async function deleteTaskWithSync(
   let synced = false;
   let error: string | undefined;
   let pendingQueue = currentState.pendingQueue.filter(
-    (q) => !(q.action === 'saveTask' && q.dedupeKey === task.taskId),
+    (q) =>
+      !(
+        q.action === 'saveTask' &&
+        normalizeTaskId(q.dedupeKey).toLowerCase() === cleanIdLower
+      ),
   );
 
-  if (typeof navigator === 'undefined' || navigator.onLine) {
+  if (typeof navigator === 'undefined' || navigator.onLine !== false) {
     try {
       await postGas(payload);
       synced = true;
-      pendingQueue = pendingQueue.filter((q) => !(q.action === 'deleteTask' && q.dedupeKey === task.taskId));
+      pendingQueue = pendingQueue.filter(
+        (q) =>
+          !(
+            q.action === 'deleteTask' &&
+            normalizeTaskId(q.dedupeKey).toLowerCase() === cleanIdLower
+          ),
+      );
     } catch (err) {
       error = err instanceof Error ? err.message : 'Chưa kết nối được Google Apps Script';
     }
   } else {
-    error = 'Đang ngoại tuyến, sẽ xóa trên Google Sheets khi có mạng';
+    error = 'Đang ngoại tuyến, đã xóa trên máy và sẽ đồng bộ xóa lên Google Sheets khi có mạng';
   }
 
   if (!synced) {
     pendingQueue = upsertPendingItem(pendingQueue, {
-      queueId: `q_del_${task.taskId}_${Date.now()}`,
+      queueId: `q_del_${cleanTaskId}_${Date.now()}`,
       action: 'deleteTask',
-      dedupeKey: task.taskId,
+      dedupeKey: cleanTaskId,
       payload,
       createdAt: new Date().toISOString(),
       attempts: 1,
@@ -583,6 +956,7 @@ export async function deleteTaskWithSync(
   const nextState: AppDataState = {
     ...currentState,
     tasks,
+    deletedTaskIds,
     pendingQueue,
     lastSyncedAt: synced ? new Date().toISOString() : currentState.lastSyncedAt,
   };
@@ -613,7 +987,7 @@ export async function saveClassLogWithSync(
     (q) => !(q.action === 'deleteClassLog' && q.dedupeKey === log.logId),
   );
 
-  if (typeof navigator === 'undefined' || navigator.onLine) {
+  if (typeof navigator === 'undefined' || navigator.onLine !== false) {
     try {
       await postGas(payload);
       synced = true;
@@ -678,7 +1052,7 @@ export async function deleteClassLogWithSync(
     (q) => !(q.action === 'saveClassLog' && q.dedupeKey === log.logId),
   );
 
-  if (typeof navigator === 'undefined' || navigator.onLine) {
+  if (typeof navigator === 'undefined' || navigator.onLine !== false) {
     try {
       await postGas(payload);
       synced = true;
@@ -777,7 +1151,7 @@ export async function submitWorkWithSync(
   let remoteMediaUrl = submission.mediaUrl;
   let pendingQueue = currentState.pendingQueue;
 
-  if (typeof navigator === 'undefined' || navigator.onLine) {
+  if (typeof navigator === 'undefined' || navigator.onLine !== false) {
     try {
       const resp = await postGas(postPayload);
       synced = true;
@@ -830,14 +1204,24 @@ export async function submitWorkWithSync(
 export async function fetchByDateFromGas(
   date: string,
   subject?: string,
-): Promise<{ tasks: StudyTask[]; submissions: Submission[]; classLogs: ClassLessonLog[] } | null> {
+): Promise<{
+  tasks: StudyTask[];
+  deletedTaskIds: string[];
+  submissions: Submission[];
+  classLogs: ClassLessonLog[];
+} | null> {
   try {
-    const params = new URLSearchParams({ action: 'getByDate', date });
+    const params = new URLSearchParams({
+      action: 'getByDate',
+      date,
+      _t: String(Date.now()),
+    });
     if (subject) params.set('subject', subject);
     const resp = await fetchGasJson(`${GAS_WEB_APP_URL}?${params.toString()}`);
     const payload = (resp.data && typeof resp.data === 'object' ? resp.data : resp) as Record<string, unknown>;
     return {
       tasks: normalizeTasks(payload.tasks),
+      deletedTaskIds: normalizeDeletedIds(payload.deletedTaskIds),
       submissions: normalizeSubmissions(payload.submissions),
       classLogs: normalizeClassLogs(payload.classLogs),
     };
@@ -849,37 +1233,45 @@ export async function fetchByDateFromGas(
 /**
  * Nút "Đồng bộ / Làm mới" CHỈ được phép đẩy hàng đợi chờ (nếu có) và
  * tải dữ liệu mới nhất từ Google Sheets về HỢP NHẤT (merge) với dữ liệu hiện có.
- * Tuyệt đối KHÔNG BAO GIỜ xóa hay ghi đè thành danh sách rỗng nếu API trả về trống/lỗi.
+ * Tuyệt đối KHÔNG BAO GIỜ xóa hay ghi đè thành danh sách bài nộp rỗng nếu API trả về trống/lỗi.
+ * Đồng thời bảo toàn mọi thao tác xóa nhiệm vụ (`deletedTaskIds`) và thay thế danh sách HS mới hơn.
  */
 export async function syncWithGoogleAppsScript(
-  currentState: AppDataState,
+  stateOrGetter: AppDataState | (() => AppDataState),
 ): Promise<{ nextState: AppDataState; result: SyncResult }> {
-  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+  const getLatestState =
+    typeof stateOrGetter === 'function' ? stateOrGetter : () => stateOrGetter;
+  const initialState = getLatestState();
+
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     return {
-      nextState: currentState,
+      nextState: initialState,
       result: {
         ok: false,
         offlineOrBlocked: true,
-        message: 'Thiết bị đang ngoại tuyến. Toàn bộ bài đã nộp vẫn được giữ an toàn trên máy.',
+        message: 'Thiết bị đang ngoại tuyến. Toàn bộ dữ liệu và bài đã nộp vẫn được giữ an toàn trên máy.',
         syncedCount: 0,
-        pendingCount: currentState.pendingQueue.length,
+        pendingCount: initialState.pendingQueue.length,
       },
     };
   }
 
-  let workingQueue = [...currentState.pendingQueue];
-  let workingSubmissions = [...currentState.submissions];
-  let workingClassLogs = [...(currentState.classLogs || [])];
+  const syncStartedAt = new Date().toISOString();
+  const initialQueue = [...initialState.pendingQueue];
+  let workingSubmissions = [...initialState.submissions];
+  let workingClassLogs = [...(initialState.classLogs || [])];
   let syncedCount = 0;
   let lastErrorMsg = '';
 
-  // 1. Flush pending queue sequentially
-  const remainingQueue: PendingSyncItem[] = [];
+  const flushedQueueIds = new Set<string>();
+  const failedItemsByQueueId = new Map<string, PendingSyncItem>();
   const seenSubmissionIds = new Set<string>();
 
-  for (const item of workingQueue) {
+  // 1. Flush pending queue sequentially
+  for (const item of initialQueue) {
     if (item.action === 'submitWork') {
       if (seenSubmissionIds.has(item.dedupeKey)) {
+        flushedQueueIds.add(item.queueId);
         continue;
       }
       seenSubmissionIds.add(item.dedupeKey);
@@ -894,6 +1286,11 @@ export async function syncWithGoogleAppsScript(
         if (payloadToSend.recordedBy === undefined && payloadToSend.recorderName !== undefined) {
           payloadToSend.recordedBy = payloadToSend.recorderName;
         }
+      }
+      if (item.action === 'deleteTask') {
+        const cleanId = normalizeTaskId(payloadToSend.taskId ?? payloadToSend.id ?? item.dedupeKey);
+        payloadToSend.taskId = cleanId;
+        payloadToSend.id = cleanId;
       }
       if (item.localMediaKey) {
         const media = await getLocalMediaBlob(item.localMediaKey);
@@ -910,6 +1307,7 @@ export async function syncWithGoogleAppsScript(
 
       const resp = await postGas(payloadToSend);
       syncedCount++;
+      flushedQueueIds.add(item.queueId);
 
       if (item.action === 'submitWork') {
         const dataObj = (resp.data && typeof resp.data === 'object' ? resp.data : resp) as Record<
@@ -939,7 +1337,7 @@ export async function syncWithGoogleAppsScript(
       }
     } catch (err) {
       lastErrorMsg = err instanceof Error ? err.message : 'Lỗi đồng bộ';
-      remainingQueue.push({
+      failedItemsByQueueId.set(item.queueId, {
         ...item,
         attempts: item.attempts + 1,
         lastError: lastErrorMsg,
@@ -947,91 +1345,178 @@ export async function syncWithGoogleAppsScript(
     }
   }
 
-  workingQueue = remainingQueue;
-
-  // 2. Pull latest data via GET action=getAll and MERGE safely (never wipe existing local submissions!)
+  // 2. Pull latest data via GET action=getAll (with cache-buster) and MERGE against latest live state
   try {
-    const resp = await fetchGasJson(`${GAS_WEB_APP_URL}?action=getAll`);
+    const resp = await fetchGasJson(`${GAS_WEB_APP_URL}?action=getAll&_t=${Date.now()}`);
     const payload = (resp.data && typeof resp.data === 'object' ? resp.data : resp) as Record<string, unknown>;
 
-    const remoteStudents = normalizeStudents(payload.students);
+    // Re-read latest state AFTER async network roundtrips so concurrent deletes/saves are NEVER lost!
+    const latest = getLatestState();
+
+    // Reconcile pending queue: keep newly added items + failed items, drop flushed items
+    const reconciledQueue: PendingSyncItem[] = [];
+    for (const q of latest.pendingQueue) {
+      if (flushedQueueIds.has(q.queueId)) continue;
+      const updatedFail = failedItemsByQueueId.get(q.queueId);
+      reconciledQueue.push(updatedFail || q);
+    }
+
+    const remoteStudents = normalizeStudentsList(payload.students);
+    const remoteStudentsUpdatedAt = payload.studentsUpdatedAt
+      ? String(payload.studentsUpdatedAt)
+      : '';
+    const hasRemoteTasksArray = Array.isArray(payload.tasks);
     const remoteTasks = normalizeTasks(payload.tasks);
+    const remoteDeletedTaskIds = normalizeDeletedIds(payload.deletedTaskIds);
     const remoteSubs = normalizeSubmissions(payload.submissions);
     const remoteClassLogs = normalizeClassLogs(payload.classLogs);
 
-    const pendingDeletedTaskIds = new Set(
-      workingQueue.filter((q) => q.action === 'deleteTask').map((q) => q.dedupeKey),
+    // Reconcile deletedTaskIds: keep local + remote + queued deleteTask, excluding any task queued to be re-saved
+    const pendingSavedTaskIdsLower = new Set(
+      reconciledQueue
+        .filter((q) => q.action === 'saveTask')
+        .map((q) => normalizeTaskId(q.dedupeKey).toLowerCase())
+        .filter(Boolean),
     );
-    const pendingSavedTasks = currentState.tasks.filter((t) =>
-      workingQueue.some((q) => q.action === 'saveTask' && q.dedupeKey === t.taskId),
+    const pendingDeletedTaskIdsLower = new Set(
+      reconciledQueue
+        .filter((q) => q.action === 'deleteTask')
+        .map((q) => normalizeTaskId(q.dedupeKey).toLowerCase())
+        .filter(Boolean),
     );
+
+    const combinedDeletedIds = normalizeDeletedIds([
+      ...(latest.deletedTaskIds || []),
+      ...remoteDeletedTaskIds,
+      ...Array.from(pendingDeletedTaskIdsLower),
+    ]).filter((id) => !pendingSavedTaskIdsLower.has(normalizeTaskId(id).toLowerCase()));
+
+    const deletedSetLower = new Set(
+      combinedDeletedIds.map((id) => normalizeTaskId(id).toLowerCase()),
+    );
+
+    const pendingSavedTasks = latest.tasks.filter((t) =>
+      pendingSavedTaskIdsLower.has(normalizeTaskId(t.taskId).toLowerCase()),
+    );
+
+    // Any task created/edited locally while sync was in-flight must also be preserved
+    const inFlightCreatedTasks = latest.tasks.filter(
+      (t) =>
+        t.updatedAt &&
+        t.updatedAt > syncStartedAt &&
+        !deletedSetLower.has(normalizeTaskId(t.taskId).toLowerCase()),
+    );
+
+    // When getAll succeeds with payload.tasks array, remoteTasks is authoritative for server state
+    // so deletions performed on this or another device propagate cleanly and sample tasks don't linger.
+    const mergedTasks = filterTasksByDeleted(
+      deduplicateTasks(
+        hasRemoteTasksArray
+          ? [...remoteTasks, ...pendingSavedTasks, ...inFlightCreatedTasks]
+          : [...latest.tasks, ...remoteTasks, ...pendingSavedTasks],
+      ),
+      combinedDeletedIds,
+    );
+
+    // Reconcile Students safely:
+    // Never overwrite if a saveStudents item is still pending OR local student list was saved more recently than remote!
+    const hasPendingStudents = reconciledQueue.some((q) => q.action === 'saveStudents');
+    const localStudentsNewerDuringSync = Boolean(
+      latest.studentsUpdatedAt && latest.studentsUpdatedAt > syncStartedAt,
+    );
+    const localStudentsNewerThanRemote = Boolean(
+      latest.studentsUpdatedAt &&
+        remoteStudentsUpdatedAt &&
+        latest.studentsUpdatedAt > remoteStudentsUpdatedAt,
+    );
+
+    const shouldKeepLocalStudents =
+      hasPendingStudents || localStudentsNewerDuringSync || localStudentsNewerThanRemote;
+
+    const finalStudents =
+      !shouldKeepLocalStudents && remoteStudents.length > 0
+        ? remoteStudents
+        : latest.students;
+    const finalClassName =
+      !shouldKeepLocalStudents && payload.className
+        ? String(payload.className)
+        : latest.className;
+    const finalStudentsUpdatedAt =
+      !shouldKeepLocalStudents && remoteStudentsUpdatedAt
+        ? remoteStudentsUpdatedAt
+        : latest.studentsUpdatedAt || null;
 
     const pendingDeletedLogIds = new Set(
-      workingQueue.filter((q) => q.action === 'deleteClassLog').map((q) => q.dedupeKey),
+      reconciledQueue.filter((q) => q.action === 'deleteClassLog').map((q) => q.dedupeKey),
     );
-    const pendingSavedLogs = workingClassLogs.filter((l) =>
-      workingQueue.some((q) => q.action === 'saveClassLog' && q.dedupeKey === l.logId),
+    const pendingSavedLogs = [...workingClassLogs, ...(latest.classLogs || [])].filter((l) =>
+      reconciledQueue.some((q) => q.action === 'saveClassLog' && q.dedupeKey === l.logId),
     );
-
-    // Preserve local tasks + merge remote tasks (only excluding tasks explicitly queued for deletion)
-    const mergedTasks = deduplicateTasks([
-      ...currentState.tasks.filter((t) => !pendingDeletedTaskIds.has(t.taskId)),
-      ...remoteTasks.filter((t) => !pendingDeletedTaskIds.has(t.taskId)),
-      ...pendingSavedTasks,
-    ]);
-
     const mergedClassLogs = deduplicateClassLogs([
+      ...(latest.classLogs || []).filter((l) => !pendingDeletedLogIds.has(l.logId)),
       ...workingClassLogs.filter((l) => !pendingDeletedLogIds.has(l.logId)),
       ...remoteClassLogs.filter((l) => !pendingDeletedLogIds.has(l.logId)),
       ...pendingSavedLogs,
     ]);
 
-    // CRITICAL FIX: Merge remoteSubs WITH ALL workingSubmissions (both pending & synced)
+    // CRITICAL: Merge remoteSubs WITH ALL latest & workingSubmissions (both pending & synced)
     // so an empty/partial remote response NEVER wipes locally stored submissions!
-    const mergedSubmissions = deduplicateSubmissions([...workingSubmissions, ...remoteSubs]);
+    const mergedSubmissions = deduplicateSubmissions([
+      ...latest.submissions,
+      ...workingSubmissions,
+      ...remoteSubs,
+    ]);
 
     const nextState: AppDataState = {
-      className: String(payload.className || currentState.className),
-      students:
-        remoteStudents.length === FIXED_CLASS_SIZE
-          ? remoteStudents
-          : currentState.students,
+      className: finalClassName,
+      students: finalStudents,
+      studentsUpdatedAt: finalStudentsUpdatedAt,
       tasks: mergedTasks,
+      deletedTaskIds: combinedDeletedIds,
       submissions: mergedSubmissions,
       classLogs: mergedClassLogs,
-      pendingQueue: workingQueue,
+      pendingQueue: reconciledQueue,
       lastSyncedAt: new Date().toISOString(),
     };
     saveLocalState(nextState);
 
     const serverReturnedEmptyWhileLocalHasData =
-      remoteSubs.length === 0 && workingSubmissions.length > 0;
+      remoteSubs.length === 0 && latest.submissions.length > 0;
 
     return {
       nextState,
       result: {
-        ok: workingQueue.length === 0,
+        ok: reconciledQueue.length === 0,
         message:
-          workingQueue.length === 0
+          reconciledQueue.length === 0
             ? serverReturnedEmptyWhileLocalHasData
               ? `Đã làm mới kết nối. Google Sheets chưa trả về bài nộp nào, nên vẫn giữ nguyên ${mergedSubmissions.length} bài hiện có trên máy.`
               : syncedCount > 0
-                ? `Đã đồng bộ ${syncedCount} mục chờ và hợp nhất ${mergedSubmissions.length} bài nộp mới nhất.`
-                : `Đã đồng bộ và hợp nhất dữ liệu mới nhất (${mergedSubmissions.length} bài nộp).`
-            : `Đã hợp nhất dữ liệu, còn ${workingQueue.length} mục chờ đồng bộ lại.`,
+                ? `Đã đồng bộ ${syncedCount} mục chờ và cập nhật dữ liệu mới nhất (${finalStudents.length} HS, ${mergedTasks.length} nhiệm vụ, ${mergedSubmissions.length} bài nộp).`
+                : `Đã đồng bộ dữ liệu mới nhất (${finalStudents.length} HS, ${mergedTasks.length} nhiệm vụ, ${mergedSubmissions.length} bài nộp).`
+            : `Đã cập nhật dữ liệu, còn ${reconciledQueue.length} mục chờ đồng bộ lại${lastErrorMsg ? `: ${lastErrorMsg}` : '.'}`,
         syncedCount,
-        pendingCount: workingQueue.length,
+        pendingCount: reconciledQueue.length,
       },
     };
   } catch (err) {
+    const latest = getLatestState();
+    const reconciledQueue: PendingSyncItem[] = [];
+    for (const q of latest.pendingQueue) {
+      if (flushedQueueIds.has(q.queueId)) continue;
+      const updatedFail = failedItemsByQueueId.get(q.queueId);
+      reconciledQueue.push(updatedFail || q);
+    }
+
     const msg =
       err instanceof Error
         ? err.message
         : lastErrorMsg || 'Không thể kết nối Google Apps Script';
     const nextState: AppDataState = {
-      ...currentState,
-      submissions: deduplicateSubmissions(workingSubmissions),
-      pendingQueue: workingQueue,
+      ...latest,
+      submissions: deduplicateSubmissions([...latest.submissions, ...workingSubmissions]),
+      classLogs: deduplicateClassLogs([...(latest.classLogs || []), ...workingClassLogs]),
+      pendingQueue: reconciledQueue,
     };
     saveLocalState(nextState);
     return {
@@ -1039,9 +1524,9 @@ export async function syncWithGoogleAppsScript(
       result: {
         ok: false,
         offlineOrBlocked: true,
-        message: `${msg} — Toàn bộ ${nextState.submissions.length} bài đã nộp trên máy vẫn được giữ nguyên.`,
+        message: `${msg} — Toàn bộ ${nextState.submissions.length} bài đã nộp và dữ liệu trên máy vẫn được giữ nguyên.`,
         syncedCount,
-        pendingCount: workingQueue.length,
+        pendingCount: reconciledQueue.length,
       },
     };
   }

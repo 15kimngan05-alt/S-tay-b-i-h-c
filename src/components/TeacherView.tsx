@@ -57,7 +57,7 @@ interface TeacherViewProps {
   onSyncNow: () => Promise<void>;
   onOpenAddTask: (preselectedSubject?: string) => void;
   onOpenEditTask: (task: StudyTask) => void;
-  onDeleteTask: (task: StudyTask) => Promise<void>;
+  onDeleteTask: (task: StudyTask) => Promise<{ synced: boolean; error?: string } | void>;
   onOpenCopyTasks: () => void;
   onOpenStudentsModal: () => void;
   onOpenDataSettings: () => void;
@@ -131,6 +131,8 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
   const [copiedNotice, setCopiedNotice] = useState<string | null>(null);
   const [comparingPair, setComparingPair] = useState<DuplicatePair | null>(null);
   const [comparingMultiGroup, setComparingMultiGroup] = useState<MultiSubjectReuseGroup | null>(null);
+  const [confirmDeleteTaskId, setConfirmDeleteTaskId] = useState<string | null>(null);
+  const [deletingTaskId, setDeletingTaskId] = useState<string | null>(null);
   const [dupScope, setDupScope] = useState<'date_related' | 'all_history'>('date_related');
   const [dupTypeFilter, setDupTypeFilter] = useState<
     'all' | 'multi_subject' | 'cross_date' | 'cross_subject' | 'renamed' | 'content'
@@ -252,6 +254,8 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
     }
   }, [scopedNonMultiPairs, dupTypeFilter]);
 
+  const classSize = students.length || FIXED_CLASS_SIZE;
+
   const submittedCount = useMemo(() => {
     let c = 0;
     for (const st of students) {
@@ -260,7 +264,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
     return c;
   }, [students, activeSubjectSubMap]);
 
-  const missingCount = Math.max(0, FIXED_CLASS_SIZE - submittedCount);
+  const missingCount = Math.max(0, classSize - submittedCount);
 
   const flaggedSimilarityCount = useMemo(() => {
     let c = 0;
@@ -282,7 +286,13 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
       }
       if (q) {
         const numStr = String(st.stt).padStart(2, '0');
-        return st.name.toLowerCase().includes(q) || numStr.includes(q) || st.id.toLowerCase().includes(q);
+        return (
+          st.name.toLowerCase().includes(q) ||
+          numStr.includes(q) ||
+          st.id.toLowerCase().includes(q) ||
+          (st.studentCode || '').toLowerCase().includes(q) ||
+          (st.groupName || '').toLowerCase().includes(q)
+        );
       }
       return true;
     });
@@ -406,7 +416,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
               className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs sm:text-sm font-medium text-slate-700 transition-colors hover:bg-slate-50 whitespace-nowrap"
             >
               <Users className="h-4 w-4" />
-              Danh sách 44 HS
+              Danh sách {classSize} HS
             </button>
             <button
               type="button"
@@ -704,8 +714,10 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
               const done = subMap
                 ? students.filter((st) => subMap.has(st.id)).length
                 : 0;
-              const missing = Math.max(0, FIXED_CLASS_SIZE - done);
+              const missing = Math.max(0, classSize - done);
               const active = task.taskId === activeTask?.taskId;
+              const isConfirmingDelete = confirmDeleteTaskId === task.taskId;
+              const isDeletingThis = deletingTaskId === task.taskId;
 
               return (
                 <div
@@ -740,37 +752,68 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                       className="flex items-center gap-1 shrink-0"
                       onClick={(e) => e.stopPropagation()}
                     >
-                      <button
-                        type="button"
-                        onClick={() => onOpenEditTask(task)}
-                        title="Sửa môn / nhiệm vụ"
-                        className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-slate-400 hover:bg-slate-100 hover:text-slate-700"
-                      >
-                        <Edit3 className="h-3.5 w-3.5" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => onDeleteTask(task)}
-                        title="Xóa môn / nhiệm vụ"
-                        className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-slate-400 hover:bg-rose-50 hover:text-rose-600"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
+                      {isConfirmingDelete ? (
+                        <>
+                          <button
+                            type="button"
+                            disabled={isDeletingThis}
+                            onClick={async () => {
+                              setDeletingTaskId(task.taskId);
+                              try {
+                                await onDeleteTask(task);
+                              } finally {
+                                setDeletingTaskId(null);
+                                setConfirmDeleteTaskId(null);
+                              }
+                            }}
+                            className="rounded-lg bg-rose-600 px-2 py-1 text-[11px] font-semibold text-white hover:bg-rose-700 disabled:opacity-60"
+                          >
+                            {isDeletingThis ? 'Đang xóa...' : 'Xác nhận xóa'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isDeletingThis}
+                            onClick={() => setConfirmDeleteTaskId(null)}
+                            className="rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-50"
+                          >
+                            Hủy
+                          </button>
+                        </>
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => onOpenEditTask(task)}
+                            title="Sửa môn / nhiệm vụ"
+                            className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+                          >
+                            <Edit3 className="h-3.5 w-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteTaskId(task.taskId)}
+                            title="Xóa môn / nhiệm vụ"
+                            className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-slate-400 hover:bg-rose-50 hover:text-rose-600"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </>
+                      )}
                     </div>
                   </div>
 
                   <div className="mt-3 flex items-center justify-between text-xs tabular-nums">
                     <span className="font-semibold text-emerald-700">
-                      {done} / {FIXED_CLASS_SIZE} đã nộp
+                      {done} / {classSize} đã nộp
                     </span>
                     <span className="font-medium text-amber-700">
-                      {missing} / {FIXED_CLASS_SIZE} chưa nộp
+                      {missing} / {classSize} chưa nộp
                     </span>
                   </div>
                   <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-200">
                     <div
                       className="h-full rounded-full bg-emerald-600 transition-all"
-                      style={{ width: `${Math.round((done / FIXED_CLASS_SIZE) * 100)}%` }}
+                      style={{ width: `${classSize > 0 ? Math.round((done / classSize) * 100) : 0}%` }}
                     />
                   </div>
                 </div>
@@ -778,7 +821,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
             })}
           </section>
 
-          {/* Active Subject Details + 44-Student Roster & Inspector */}
+          {/* Active Subject Details + Student Roster & Inspector */}
           {activeTask && (
             <section className="space-y-4">
               {/* Subject Header & Quick Actions */}
@@ -789,11 +832,11 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                       <span className="font-bold text-blue-700">{activeTask.subject}</span>
                       <span aria-hidden="true">·</span>
                       <span className="tabular-nums font-semibold text-emerald-700">
-                        {submittedCount} / {FIXED_CLASS_SIZE} học sinh đã nộp
+                        {submittedCount} / {classSize} học sinh đã nộp
                       </span>
                       <span aria-hidden="true">·</span>
                       <span className="tabular-nums font-semibold text-amber-700">
-                        {missingCount} / {FIXED_CLASS_SIZE} chưa nộp
+                        {missingCount} / {classSize} chưa nộp
                       </span>
                       {activeTask.deadline && (
                         <>
@@ -1100,7 +1143,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                             : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
                         }`}
                       >
-                        Tất cả ({FIXED_CLASS_SIZE})
+                        Tất cả ({classSize})
                       </button>
                       <button
                         type="button"
@@ -1178,6 +1221,11 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                                 <span className="truncate text-sm font-semibold text-slate-900">
                                   {st.name}
                                 </span>
+                                {st.groupName && (
+                                  <span className="shrink-0 text-[11px] font-medium text-slate-500">
+                                    · {st.groupName}
+                                  </span>
+                                )}
                               </div>
 
                               {topMatch && (

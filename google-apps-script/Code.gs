@@ -2,14 +2,14 @@
  * Google Apps Script Backend chuẩn cho ứng dụng "Sổ Tay Ôn Bài" (Lớp 44 học sinh)
  * - Hỗ trợ GET: action=getAll, action=getByDate&date=...&subject=...
  * - Hỗ trợ POST: action=saveStudents, saveTask, deleteTask, submitWork, saveClassLog, deleteClassLog
- * - Lưu trữ bền vững lên Google Sheets (Students, Tasks, Submissions, NhatKyLop, Settings)
+ * - Lưu trữ bền vững lên Google Sheets (DanhSach44HS, NhiemVu, Submissions, NhatKyLop, Settings)
  * - Lưu tệp đa phương tiện (hình ảnh, âm thanh, video) lên Google Drive phân thư mục theo Ngày / Môn
  * - Khử trùng lặp theo submissionId (upsert) & ép định dạng chuỗi cho cột ngày để tránh lệch múi giờ.
  */
 
 var DRIVE_ROOT_FOLDER_NAME = 'SoTayOnBai_Lop44';
-var SHEET_STUDENTS = 'Students';
-var SHEET_TASKS = 'Tasks';
+var SHEET_STUDENTS = 'DanhSach44HS';
+var SHEET_TASKS = 'NhiemVu';
 var SHEET_SUBMISSIONS = 'Submissions';
 var SHEET_CLASS_LOGS = 'NhatKyLop';
 var SHEET_SETTINGS = 'Settings';
@@ -25,6 +25,7 @@ function doGet(e) {
       var allTasks = readTasks_();
       var allSubs = readSubmissions_();
       var allLogs = readClassLogs_();
+      var deletedIds = readDeletedTaskIds_();
 
       var filteredTasks = allTasks.filter(function (t) {
         if (date && t.date !== date) return false;
@@ -45,6 +46,7 @@ function doGet(e) {
       return jsonResponse_({
         ok: true,
         tasks: filteredTasks,
+        deletedTaskIds: deletedIds,
         submissions: filteredSubs,
         classLogs: filteredLogs,
       });
@@ -60,9 +62,11 @@ function doGet(e) {
     // Default: action=getAll
     return jsonResponse_({
       ok: true,
-      className: readClassName_(),
+      className: readSetting_('className') || 'Lớp chủ nhiệm · Sĩ số 44',
+      studentsUpdatedAt: readSetting_('studentsUpdatedAt') || '',
       students: readStudents_(),
       tasks: readTasks_(),
+      deletedTaskIds: readDeletedTaskIds_(),
       submissions: readSubmissions_(),
       classLogs: readClassLogs_(),
     });
@@ -83,18 +87,28 @@ function doPost(e) {
     var action = String(body.action || '');
 
     if (action === 'saveStudents') {
-      saveStudents_(body.students || [], body.className || '');
-      return jsonResponse_({ ok: true, count: (body.students || []).length });
+      var savedInfo = saveStudents_(body.students || [], body.className || '', body.updatedAt || '');
+      return jsonResponse_({
+        ok: true,
+        count: savedInfo.count,
+        className: savedInfo.className,
+        studentsUpdatedAt: savedInfo.studentsUpdatedAt,
+      });
     }
 
     if (action === 'saveTask') {
-      saveTask_(body);
-      return jsonResponse_({ ok: true, taskId: body.taskId || '' });
+      var savedTask = saveTask_(body);
+      return jsonResponse_({ ok: true, taskId: savedTask.taskId });
     }
 
     if (action === 'deleteTask') {
-      deleteTask_(body.taskId, body.date, body.subject);
-      return jsonResponse_({ ok: true, deletedTaskId: body.taskId || '' });
+      var rawTaskId = String(body.taskId || body.id || '').trim();
+      var deletedCount = deleteTask_(rawTaskId, body.date, body.subject);
+      return jsonResponse_({
+        ok: true,
+        deletedTaskId: rawTaskId,
+        deletedCount: deletedCount,
+      });
     }
 
     if (action === 'submitWork') {
@@ -144,8 +158,9 @@ function getOrCreateSheet_(name, headers) {
     sheet.appendRow(headers);
     sheet.setFrozenRows(1);
   } else {
-    // Ensure any newly added columns exist in header row
-    var existingHeaders = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0];
+    var existingHeaders = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0].map(function (h) {
+      return String(h).trim();
+    });
     headers.forEach(function (h) {
       if (existingHeaders.indexOf(h) === -1) {
         sheet.getRange(1, sheet.getLastColumn() + 1).setValue(h);
@@ -172,127 +187,348 @@ function normalizeDateStr_(val) {
   return s.slice(0, 10);
 }
 
-function readClassName_() {
+function readSetting_(key) {
   var sheet = getOrCreateSheet_(SHEET_SETTINGS, ['key', 'value']);
   var rows = sheet.getDataRange().getValues();
   for (var i = 1; i < rows.length; i++) {
-    if (String(rows[i][0]) === 'className' && rows[i][1]) {
-      return String(rows[i][1]);
+    if (String(rows[i][0]).trim() === String(key)) {
+      return rows[i][1] ? String(rows[i][1]) : '';
     }
   }
-  return 'Lớp chủ nhiệm · Sĩ số 44';
+  return '';
 }
 
-function saveStudents_(students, className) {
-  if (className) {
-    var settingsSheet = getOrCreateSheet_(SHEET_SETTINGS, ['key', 'value']);
-    var sRows = settingsSheet.getDataRange().getValues();
-    var updated = false;
-    for (var i = 1; i < sRows.length; i++) {
-      if (String(sRows[i][0]) === 'className') {
-        settingsSheet.getRange(i + 1, 2).setValue(String(className));
-        updated = true;
-        break;
-      }
-    }
-    if (!updated) {
-      settingsSheet.appendRow(['className', String(className)]);
-    }
-  }
-
-  var headers = ['id', 'stt', 'name', 'note'];
-  var sheet = getOrCreateSheet_(SHEET_STUDENTS, headers);
-  if (sheet.getLastRow() > 1) {
-    sheet.getRange(2, 1, sheet.getLastRow() - 1, sheet.getLastColumn()).clearContent();
-  }
-  var values = students.slice(0, 44).map(function (st, idx) {
-    var stt = Number(st.stt) || (idx + 1);
-    return [
-      String(st.id || ('HS' + ('0' + stt).slice(-2))),
-      stt,
-      String(st.name || ''),
-      String(st.note || ''),
-    ];
-  });
-  if (values.length > 0) {
-    sheet.getRange(2, 1, values.length, headers.length).setValues(values);
-  }
-}
-
-function readStudents_() {
-  var sheet = getOrCreateSheet_(SHEET_STUDENTS, ['id', 'stt', 'name', 'note']);
+function writeSetting_(key, value) {
+  var sheet = getOrCreateSheet_(SHEET_SETTINGS, ['key', 'value']);
   var rows = sheet.getDataRange().getValues();
-  var out = [];
   for (var i = 1; i < rows.length; i++) {
-    if (!rows[i][0] && !rows[i][2]) continue;
-    out.push({
-      id: String(rows[i][0]),
-      stt: Number(rows[i][1]) || i,
-      name: String(rows[i][2]),
-      note: rows[i][3] ? String(rows[i][3]) : '',
-    });
-  }
-  return out;
-}
-
-function saveTask_(task) {
-  var headers = ['taskId', 'date', 'subject', 'lessonTitle', 'focusContent', 'deadline', 'suggestedMindmap', 'updatedAt'];
-  var sheet = getOrCreateSheet_(SHEET_TASKS, headers);
-  var rows = sheet.getDataRange().getValues();
-  var taskId = String(task.taskId || ('task_' + Date.now()));
-  var dateStr = "'" + normalizeDateStr_(task.date);
-  var rowValues = [
-    taskId,
-    dateStr,
-    String(task.subject || ''),
-    String(task.lessonTitle || ''),
-    String(task.focusContent || ''),
-    String(task.deadline || ''),
-    JSON.stringify(task.suggestedMindmap || []),
-    String(task.updatedAt || new Date().toISOString()),
-  ];
-
-  for (var i = 1; i < rows.length; i++) {
-    if (String(rows[i][0]) === taskId) {
-      sheet.getRange(i + 1, 1, 1, headers.length).setValues([rowValues]);
+    if (String(rows[i][0]).trim() === String(key)) {
+      sheet.getRange(i + 1, 2).setValue(String(value));
       return;
     }
   }
-  sheet.appendRow(rowValues);
+  sheet.appendRow([String(key), String(value)]);
 }
 
-function deleteTask_(taskId, date, subject) {
-  var sheet = getOrCreateSheet_(SHEET_TASKS, ['taskId', 'date', 'subject', 'lessonTitle', 'focusContent', 'deadline', 'suggestedMindmap', 'updatedAt']);
-  var rows = sheet.getDataRange().getValues();
-  for (var i = rows.length - 1; i >= 1; i--) {
-    var matchById = taskId && String(rows[i][0]) === String(taskId);
-    var matchByComposite = !taskId && date && subject &&
-      normalizeDateStr_(rows[i][1]) === normalizeDateStr_(date) &&
-      String(rows[i][2]).toLowerCase() === String(subject).toLowerCase();
-    if (matchById || matchByComposite) {
-      sheet.deleteRow(i + 1);
-    }
+function readDeletedTaskIds_() {
+  var raw = readSetting_('deletedTaskIds');
+  if (!raw) return [];
+  try {
+    var parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.map(function (id) { return String(id || '').trim(); }).filter(Boolean);
+  } catch (e) {
+    return [];
   }
 }
 
-function readTasks_() {
-  var sheet = getOrCreateSheet_(SHEET_TASKS, ['taskId', 'date', 'subject', 'lessonTitle', 'focusContent', 'deadline', 'suggestedMindmap', 'updatedAt']);
-  var rows = sheet.getDataRange().getValues();
+function addDeletedTaskId_(taskId) {
+  var clean = String(taskId || '').trim();
+  if (!clean) return;
+  var existing = readDeletedTaskIds_();
+  if (existing.indexOf(clean) === -1) {
+    existing.push(clean);
+  }
+  if (existing.length > 500) {
+    existing = existing.slice(existing.length - 500);
+  }
+  writeSetting_('deletedTaskIds', JSON.stringify(existing));
+}
+
+function removeDeletedTaskId_(taskId) {
+  var clean = String(taskId || '').trim();
+  if (!clean) return;
+  var existing = readDeletedTaskIds_();
+  var filtered = existing.filter(function (id) { return id !== clean; });
+  if (filtered.length !== existing.length) {
+    writeSetting_('deletedTaskIds', JSON.stringify(filtered));
+  }
+}
+
+function getStudentHeaders_() {
+  return ['stt', 'studentCode', 'studentName', 'groupName', 'note', 'id'];
+}
+
+function saveStudents_(students, className, updatedAt) {
+  var finalClassName = className ? String(className).trim() : (readSetting_('className') || 'Lớp chủ nhiệm · Sĩ số 44');
+  var finalUpdatedAt = updatedAt ? String(updatedAt) : new Date().toISOString();
+
+  if (finalClassName) {
+    writeSetting_('className', finalClassName);
+  }
+  writeSetting_('studentsUpdatedAt', finalUpdatedAt);
+
+  var headers = getStudentHeaders_();
+  var sheet = getOrCreateSheet_(SHEET_STUDENTS, headers);
+  var colHeaders = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0].map(function (h) {
+    return String(h).trim();
+  });
+
+  var list = Array.isArray(students) ? students : [];
+  var rowsToWrite = [];
+
+  for (var idx = 0; idx < list.length && idx < 200; idx++) {
+    var st = list[idx] || {};
+    var stt = Number(st.stt) || (idx + 1);
+    var defaultCode = 'HS' + ('0' + stt).slice(-2);
+    var studentCode = String(st.studentCode || st.code || st.maHS || st.id || defaultCode).trim();
+    var studentName = String(st.studentName || st.name || st.hoTen || ('Học sinh ' + stt)).trim();
+    var groupName = String(st.groupName || st.group || st.to || '').trim();
+    var note = String(st.note || st.ghiChu || '').trim();
+    var id = String(st.id || studentCode || defaultCode).trim();
+
+    if (!studentName) continue;
+
+    var recordMap = {
+      stt: stt,
+      studentCode: studentCode,
+      studentName: studentName,
+      name: studentName,
+      groupName: groupName,
+      note: note,
+      id: id,
+    };
+
+    rowsToWrite.push(colHeaders.map(function (h) {
+      return recordMap.hasOwnProperty(h) ? recordMap[h] : '';
+    }));
+  }
+
+  var existingLastRow = sheet.getLastRow();
+  if (existingLastRow > 1) {
+    sheet.getRange(2, 1, existingLastRow - 1, sheet.getLastColumn()).clearContent();
+  }
+  if (rowsToWrite.length > 0) {
+    sheet.getRange(2, 1, rowsToWrite.length, colHeaders.length).setValues(rowsToWrite);
+  }
+  // Remove excess blank rows at the bottom if replaced list is shorter
+  if (existingLastRow > rowsToWrite.length + 1) {
+    sheet.deleteRows(rowsToWrite.length + 2, existingLastRow - (rowsToWrite.length + 1));
+  }
+
+  return {
+    count: rowsToWrite.length,
+    className: finalClassName,
+    studentsUpdatedAt: finalUpdatedAt,
+  };
+}
+
+function readStudentsFromSheet_(sheet) {
+  var data = sheet.getDataRange().getValues();
+  if (data.length <= 1) return [];
+  var colHeaders = data[0].map(function (h) { return String(h).trim(); });
   var out = [];
-  for (var i = 1; i < rows.length; i++) {
-    if (!rows[i][0]) continue;
+
+  for (var i = 1; i < data.length; i++) {
+    var row = data[i];
+    var obj = {};
+    for (var c = 0; c < colHeaders.length; c++) {
+      obj[colHeaders[c]] = row[c];
+    }
+    var stt = Number(obj.stt || obj.STT) || (out.length + 1);
+    var defaultCode = 'HS' + ('0' + stt).slice(-2);
+    var studentCode = String(obj.studentCode || obj.code || obj.maHS || obj.id || defaultCode).trim();
+    var studentName = String(obj.studentName || obj.name || obj.hoTen || '').trim();
+    var groupName = String(obj.groupName || obj.group || obj.to || '').trim();
+    var note = String(obj.note || obj.ghiChu || '').trim();
+    var id = String(obj.id || studentCode || defaultCode).trim();
+
+    if (!studentName && !studentCode) continue;
+
     out.push({
-      taskId: String(rows[i][0]),
-      date: normalizeDateStr_(rows[i][1]),
-      subject: String(rows[i][2] || ''),
-      lessonTitle: String(rows[i][3] || ''),
-      focusContent: String(rows[i][4] || ''),
-      deadline: String(rows[i][5] || ''),
-      suggestedMindmap: rows[i][6] ? String(rows[i][6]) : '[]',
-      updatedAt: String(rows[i][7] || ''),
+      id: id,
+      stt: stt,
+      studentCode: studentCode,
+      studentName: studentName || ('Học sinh ' + stt),
+      name: studentName || ('Học sinh ' + stt),
+      groupName: groupName,
+      note: note,
     });
   }
   return out;
+}
+
+function readStudents_() {
+  var mainSheet = getOrCreateSheet_(SHEET_STUDENTS, getStudentHeaders_());
+  var mainStudents = readStudentsFromSheet_(mainSheet);
+  if (mainStudents.length > 0) {
+    return mainStudents;
+  }
+
+  // Fallback to legacy "Students" sheet only if DanhSach44HS is currently empty
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var legacySheet = ss.getSheetByName('Students');
+  if (legacySheet && legacySheet.getLastRow() > 1) {
+    return readStudentsFromSheet_(legacySheet);
+  }
+  return [];
+}
+
+function getTaskHeaders_() {
+  return ['taskId', 'date', 'subject', 'lessonTitle', 'focusContent', 'deadline', 'suggestedMindmap', 'updatedAt'];
+}
+
+function saveTask_(task) {
+  var headers = getTaskHeaders_();
+  var sheet = getOrCreateSheet_(SHEET_TASKS, headers);
+  var colHeaders = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0].map(function (h) {
+    return String(h).trim();
+  });
+
+  var taskId = String(task.taskId || task.id || ('task_' + Date.now())).trim();
+  var dateNormalized = normalizeDateStr_(task.date);
+
+  // If this taskId was previously marked deleted, unmark it because it is being explicitly saved now
+  removeDeletedTaskId_(taskId);
+
+  var recordMap = {
+    taskId: taskId,
+    id: taskId,
+    date: "'" + dateNormalized,
+    subject: String(task.subject || '').trim(),
+    lessonTitle: String(task.lessonTitle || '').trim(),
+    focusContent: String(task.focusContent || '').trim(),
+    deadline: String(task.deadline || '').trim(),
+    suggestedMindmap: JSON.stringify(task.suggestedMindmap || []),
+    updatedAt: String(task.updatedAt || new Date().toISOString()),
+  };
+
+  var rowValues = colHeaders.map(function (h) {
+    return recordMap.hasOwnProperty(h) ? recordMap[h] : '';
+  });
+
+  var rows = sheet.getDataRange().getValues();
+  var idColIdx = colHeaders.indexOf('taskId');
+  if (idColIdx === -1) idColIdx = colHeaders.indexOf('id');
+
+  for (var i = 1; i < rows.length; i++) {
+    var existingId = idColIdx >= 0 ? String(rows[i][idColIdx] || '').trim() : '';
+    if (existingId && existingId === taskId) {
+      sheet.getRange(i + 1, 1, 1, colHeaders.length).setValues([rowValues]);
+      return { taskId: taskId };
+    }
+  }
+  sheet.appendRow(rowValues);
+  return { taskId: taskId };
+}
+
+function deleteTaskOnSheet_(sheet, targetId, date, subject) {
+  if (!sheet || sheet.getLastRow() <= 1) return 0;
+  var data = sheet.getDataRange().getValues();
+  var colHeaders = data[0].map(function (h) { return String(h).trim(); });
+  var taskIdCol = colHeaders.indexOf('taskId');
+  var idCol = colHeaders.indexOf('id');
+  var dateCol = colHeaders.indexOf('date');
+  var subjectCol = colHeaders.indexOf('subject');
+
+  var normTargetId = String(targetId || '').trim().toLowerCase();
+  var normTargetDate = normalizeDateStr_(date);
+  var normTargetSubj = String(subject || '').trim().toLowerCase();
+  var deletedCount = 0;
+
+  for (var i = data.length - 1; i >= 1; i--) {
+    var rowTaskId = taskIdCol >= 0 ? String(data[i][taskIdCol] || '').trim() : '';
+    var rowId = idCol >= 0 ? String(data[i][idCol] || '').trim() : '';
+    var effectiveRowId = (rowTaskId || rowId).toLowerCase();
+    var rowDate = dateCol >= 0 ? normalizeDateStr_(data[i][dateCol]) : '';
+    var rowSubj = subjectCol >= 0 ? String(data[i][subjectCol] || '').trim().toLowerCase() : '';
+    var fallbackCompositeId = (rowDate && rowSubj) ? ('task_' + rowDate + '_' + rowSubj) : '';
+
+    var matchById = Boolean(
+      normTargetId && (effectiveRowId === normTargetId || (fallbackCompositeId && fallbackCompositeId === normTargetId))
+    );
+    var matchByComposite = Boolean(
+      !effectiveRowId &&
+      normTargetDate &&
+      normTargetSubj &&
+      rowDate === normTargetDate &&
+      rowSubj === normTargetSubj
+    );
+
+    if (matchById || matchByComposite) {
+      sheet.deleteRow(i + 1);
+      deletedCount++;
+    }
+  }
+  return deletedCount;
+}
+
+function deleteTask_(taskId, date, subject) {
+  var cleanId = String(taskId || '').trim();
+  if (cleanId) {
+    addDeletedTaskId_(cleanId);
+  }
+
+  var mainSheet = getOrCreateSheet_(SHEET_TASKS, getTaskHeaders_());
+  var totalDeleted = deleteTaskOnSheet_(mainSheet, cleanId, date, subject);
+
+  // Also delete from legacy "Tasks" sheet if it exists so old rows never resurrect
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var legacySheet = ss.getSheetByName('Tasks');
+  if (legacySheet) {
+    totalDeleted += deleteTaskOnSheet_(legacySheet, cleanId, date, subject);
+  }
+  return totalDeleted;
+}
+
+function readTasksFromSheet_(sheet, deletedSet) {
+  var data = sheet.getDataRange().getValues();
+  if (data.length <= 1) return [];
+  var colHeaders = data[0].map(function (h) { return String(h).trim(); });
+  var out = [];
+
+  for (var i = 1; i < data.length; i++) {
+    var row = data[i];
+    var obj = {};
+    for (var c = 0; c < colHeaders.length; c++) {
+      obj[colHeaders[c]] = row[c];
+    }
+    var dateVal = normalizeDateStr_(obj.date);
+    var subjectVal = String(obj.subject || '').trim();
+    if (!dateVal || !subjectVal) continue;
+    var rawTaskId = String(obj.taskId || obj.id || ('task_' + dateVal + '_' + subjectVal)).trim();
+    if (!rawTaskId || deletedSet[rawTaskId.toLowerCase()]) continue;
+
+    out.push({
+      taskId: rawTaskId,
+      date: dateVal,
+      subject: subjectVal,
+      lessonTitle: String(obj.lessonTitle || obj.title || ''),
+      focusContent: String(obj.focusContent || obj.description || ''),
+      deadline: String(obj.deadline || ''),
+      suggestedMindmap: obj.suggestedMindmap ? String(obj.suggestedMindmap) : '[]',
+      updatedAt: String(obj.updatedAt || ''),
+    });
+  }
+  return out;
+}
+
+function readTasks_() {
+  var deletedIds = readDeletedTaskIds_();
+  var deletedSet = {};
+  deletedIds.forEach(function (id) {
+    deletedSet[String(id).trim().toLowerCase()] = true;
+  });
+
+  var mainSheet = getOrCreateSheet_(SHEET_TASKS, getTaskHeaders_());
+  var mainTasks = readTasksFromSheet_(mainSheet, deletedSet);
+
+  // Merge any non-deleted tasks from legacy "Tasks" sheet if present
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var legacySheet = ss.getSheetByName('Tasks');
+  if (!legacySheet || legacySheet.getLastRow() <= 1) {
+    return mainTasks;
+  }
+
+  var byId = {};
+  mainTasks.forEach(function (t) { byId[t.taskId.toLowerCase()] = true; });
+  readTasksFromSheet_(legacySheet, deletedSet).forEach(function (t) {
+    if (!byId[t.taskId.toLowerCase()]) {
+      byId[t.taskId.toLowerCase()] = true;
+      mainTasks.push(t);
+    }
+  });
+  return mainTasks;
 }
 
 function getOrCreateSubFolder_(parent, name) {

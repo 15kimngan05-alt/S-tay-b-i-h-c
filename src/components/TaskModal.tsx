@@ -24,7 +24,7 @@ interface TaskModalProps {
   initialSubject?: string;
   classLogs: ClassLessonLog[];
   onClose: () => void;
-  onSave: (task: StudyTask) => Promise<void>;
+  onSave: (task: StudyTask) => Promise<{ synced: boolean; error?: string }>;
 }
 
 export const TaskModal: React.FC<TaskModalProps> = ({
@@ -121,7 +121,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
 
       const taskId = initialTask?.taskId || `task_${taskDate}_${Date.now().toString(36)}`;
 
-      await onSave({
+      const res = await onSave({
         taskId,
         date: taskDate,
         subject: subject.trim(),
@@ -131,7 +131,15 @@ export const TaskModal: React.FC<TaskModalProps> = ({
         suggestedMindmap: cleanedBranches,
         updatedAt: new Date().toISOString(),
       });
-      onClose();
+      if (res.synced) {
+        onClose();
+      } else {
+        setError(
+          `Đã lưu bản nháp trên máy nhưng chưa gửi được lên Google Sheets: ${
+            res.error || 'Lỗi kết nối'
+          }. Thầy/cô có thể bấm lại nút lưu để thử gửi lại hoặc Đóng để dùng tạm.`,
+        );
+      }
     } finally {
       setSaving(false);
     }

@@ -65,7 +65,9 @@ export const StudentView: React.FC<StudentViewProps> = ({
   onSubmitWork,
 }) => {
   const activeStudent = useMemo(
-    () => students.find((s) => s.id === selectedStudentId) || students[0],
+    () =>
+      students.find((s) => s.id === selectedStudentId || s.studentCode === selectedStudentId) ||
+      students[0],
     [students, selectedStudentId],
   );
 
@@ -287,7 +289,7 @@ export const StudentView: React.FC<StudentViewProps> = ({
               className="flex items-center gap-1.5 text-xs font-semibold text-slate-600"
             >
               <UserCheck className="h-3.5 w-3.5 text-blue-700" />
-              Học sinh thực hiện (Lớp 44 HS)
+              Học sinh thực hiện (Lớp {students.length} HS)
             </label>
             <select
               id="student-picker"
@@ -298,6 +300,7 @@ export const StudentView: React.FC<StudentViewProps> = ({
               {students.map((st) => (
                 <option key={st.id} value={st.id}>
                   {String(st.stt).padStart(2, '0')}. {st.name}
+                  {st.groupName ? ` (${st.groupName})` : ''}
                 </option>
               ))}
             </select>
