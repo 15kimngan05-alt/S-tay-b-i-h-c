@@ -180,18 +180,25 @@ export const CompareSubmissionsModal: React.FC<CompareSubmissionsModalProps> = (
                 />
                 <span>
                   {multiGroup
-                    ? `${multiGroup.reasonLabel} (${multiGroup.matchedSubjectCount}/${multiGroup.totalDayTaskCount} môn) — Khớp ${multiGroup.score}%`
+                    ? `Trùng tệp đính kèm (${multiGroup.score}%) — ${multiGroup.reasonLabel} (${multiGroup.matchedSubjectCount}/${multiGroup.totalDayTaskCount} môn)`
                     : pair
-                      ? `${pair.tags.join(' · ')} — Mức độ trùng lặp ${pair.score}%`
+                      ? `${pair.reasonLabel} (${pair.score}%)${
+                          pair.tags.filter((t) => t !== pair.reasonLabel).length > 0
+                            ? ` · ${pair.tags.filter((t) => t !== pair.reasonLabel).join(' · ')}`
+                            : ''
+                        }`
                       : ''}
                 </span>
               </div>
             </div>
 
-            {pair?.isCrossDate && (
-              <p className="mt-1.5 text-xs font-medium text-rose-900">
-                <strong>Bài nộp trước đó:</strong> Ngày {formatDateVi(pair.subA.date)} · Môn{' '}
-                {pair.subA.subject} · Học sinh {pair.subA.studentName}
+            {pair && (
+              <p className="mt-1.5 text-xs font-medium tabular-nums">
+                <strong>{pair.subA.studentName}</strong> (nộp {formatTimeShort(pair.subA.submittedAt) || '—'} ·{' '}
+                {formatDateVi(pair.subA.date)} · {pair.subA.subject}){' '}
+                <span aria-hidden="true">↔</span>{' '}
+                <strong>{pair.subB.studentName}</strong> (nộp {formatTimeShort(pair.subB.submittedAt) || '—'} ·{' '}
+                {formatDateVi(pair.subB.date)} · {pair.subB.subject})
               </p>
             )}
 

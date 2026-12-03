@@ -183,10 +183,124 @@ interface TextProfile {
   phraseMap: Map<string, string>;
 }
 
-function buildTextProfile(sub: Submission): TextProfile {
-  const parts = extractSubmissionTextParts(sub);
-  const rawCombined = parts.join(' ');
-  const normalizedFull = normalizeTextForComparison(rawCombined);
+interface TaskExclusionData {
+  phrases: string[]; // normalized phrases sorted longest-first
+  phraseSet: Set<string>;
+}
+
+function buildTaskExclusionMap(allTasks: StudyTask[]): Map<string, TaskExclusionData> {
+  const rawMap = new Map<string, Set<string>>();
+
+  const addPhrase = (set: Set<string>, raw: string) => {
+    const norm = normalizeTextForComparison(raw);
+    if (norm.length >= 4) {
+      set.add(norm);
+    }
+    // Also strip leading numbering like "1. " or "a) " from branch titles
+    const withoutIndex = norm.replace(/^\d+\s+/, '').trim();
+    if (withoutIndex.length >= 4) {
+      set.add(withoutIndex);
+    }
+  };
+
+  for (const task of allTasks) {
+    const key = `${task.date}__${normalizeSubjectKey(task.subject)}`;
+    let set = rawMap.get(key);
+    if (!set) {
+      set = new Set<string>();
+      rawMap.set(key, set);
+    }
+    if (task.subject) addPhrase(set, task.subject);
+    if (task.lessonTitle) {
+      addPhrase(set, task.lessonTitle);
+      for (const seg of task.lessonTitle.split(/[,;:\-\n/|]+/)) {
+        addPhrase(set, seg);
+      }
+    }
+    if (task.focusContent) {
+      addPhrase(set, task.focusContent);
+      for (const seg of task.focusContent.split(/[,;\n/|]+/)) {
+        addPhrase(set, seg);
+      }
+    }
+    for (const branch of task.suggestedMindmap || []) {
+      if (branch.title) addPhrase(set, branch.title);
+      for (const kw of branch.keywords || []) {
+        if (kw) addPhrase(set, kw);
+      }
+    }
+  }
+
+  const out = new Map<string, TaskExclusionData>();
+  for (const [key, set] of rawMap.entries()) {
+    const phrases = Array.from(set).sort((a, b) => b.length - a.length);
+    out.set(key, { phrases, phraseSet: set });
+  }
+  return out;
+}
+
+function stripExcludedPhrases(normalizedText: string, exclusion?: TaskExclusionData): string {
+  if (!normalizedText || !exclusion || exclusion.phrases.length === 0) {
+    return normalizedText;
+  }
+  let text = ` ${normalizedText} `;
+  for (const phrase of exclusion.phrases) {
+    if (!text.includes(` ${phrase} `)) continue;
+    const escaped = phrase.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = new RegExp(`(?:^|\\s)${escaped}(?=\\s|$)`, 'g');
+    text = text.replace(re, ' ');
+    text = ` ${text.replace(/\s+/g, ' ').trim()} `;
+  }
+  return text.replace(/\s+/g, ' ').trim();
+}
+
+function buildTextProfile(sub: Submission, exclusion?: TaskExclusionData): TextProfile {
+  const rawParts = extractSubmissionTextParts(sub);
+  const cleanedParts: string[] = [];
+  const phraseMap = new Map<string, string>();
+  const tonedTokens = new Set<string>();
+  const tonedBigrams = new Set<string>();
+
+  for (const rawPart of rawParts) {
+    const subPhrases = rawPart
+      .split(/[,;\n/|]+/)
+      .map((s) => s.trim())
+      .filter((s) => s.length >= 2);
+
+    for (const phrase of subPhrases) {
+      const cleanedPhraseNorm = stripExcludedPhrases(normalizeTextForComparison(phrase), exclusion);
+      if (
+        cleanedPhraseNorm.length >= 3 &&
+        !exclusion?.phraseSet.has(cleanedPhraseNorm) &&
+        !phraseMap.has(cleanedPhraseNorm)
+      ) {
+        phraseMap.set(cleanedPhraseNorm, phrase);
+      }
+    }
+
+    const cleanedPartNorm = stripExcludedPhrases(normalizeTextForComparison(rawPart), exclusion);
+    if (cleanedPartNorm) {
+      cleanedParts.push(cleanedPartNorm);
+
+      const words = stripVietnameseTones(cleanedPartNorm)
+        .replace(/[^a-z0-9\s]/g, ' ')
+        .split(/\s+/)
+        .map((w) => w.trim())
+        .filter((w) => w.length >= 2 && !VIETNAMESE_STOPWORDS.has(w));
+
+      for (let i = 0; i < words.length; i++) {
+        tonedTokens.add(words[i]);
+        if (i + 1 < words.length) {
+          tonedBigrams.add(`${words[i]} ${words[i + 1]}`);
+        }
+      }
+    }
+  }
+
+  const normalizedFull = stripExcludedPhrases(
+    cleanedParts.join(' ').replace(/\s+/g, ' ').trim(),
+    exclusion,
+  );
   const nfcWords = normalizedFull ? normalizedFull.split(' ').filter(Boolean) : [];
   const nfcWordSet = new Set(nfcWords);
 
@@ -195,37 +309,6 @@ function buildTextProfile(sub: Submission): TextProfile {
   if (compact.length >= 3) {
     for (let i = 0; i <= compact.length - 3; i++) {
       charTrigrams.add(compact.slice(i, i + 3));
-    }
-  }
-
-  const tonedTokens = new Set<string>();
-  const tonedBigrams = new Set<string>();
-  const phraseMap = new Map<string, string>();
-
-  for (const rawPart of parts) {
-    const subPhrases = rawPart
-      .split(/[,;\n/|]+/)
-      .map((s) => s.trim())
-      .filter((s) => s.length >= 2);
-
-    for (const phrase of subPhrases) {
-      const normPhrase = normalizeTextForComparison(phrase);
-      if (normPhrase.length >= 2 && !phraseMap.has(normPhrase)) {
-        phraseMap.set(normPhrase, phrase);
-      }
-    }
-
-    const words = stripVietnameseTones(rawPart)
-      .replace(/[^a-z0-9\s]/g, ' ')
-      .split(/\s+/)
-      .map((w) => w.trim())
-      .filter((w) => w.length >= 2 && !VIETNAMESE_STOPWORDS.has(w));
-
-    for (let i = 0; i < words.length; i++) {
-      tonedTokens.add(words[i]);
-      if (i + 1 < words.length) {
-        tonedBigrams.add(`${words[i]} ${words[i + 1]}`);
-      }
     }
   }
 
@@ -501,12 +584,18 @@ export interface GlobalDuplicateAnalysisResult {
   multiSubjectReuseGroups: MultiSubjectReuseGroup[];
 }
 
+export const MIN_TEXT_DUPLICATE_CHARS = 80;
+export const HIGH_TEXT_DUPLICATE_SCORE = 90;
+export const MEDIUM_TEXT_SIMILARITY_SCORE = 80;
+
 /**
- * Phân tích đối chiếu trùng lặp XUYÊN SUỐT toàn bộ lịch sử bài nộp:
- * - Bỏ qua tên file khi đối chiếu ảnh/tệp (dùng mediaHash, fileHash, imageFingerprint, fileSize, link)
- * - Phát hiện trùng ảnh/tệp khác tên file, khác môn, khác ngày
- * - Phát hiện quy tắc: "1 HS dùng chung 1 ảnh cho nhiều môn trong ngày"
- * - Đối chiếu nội dung văn bản đã chuẩn hóa Unicode NFC (cùng ngày/cùng môn và sao chép chéo >= 85%)
+ * Phân tích đối chiếu trùng lặp XUYÊN SUỐT toàn bộ lịch sử bài nộp với 2 cơ chế tách biệt:
+ * 1. Trùng tệp đính kèm (mediaHash / fileHash / imageFingerprint / fileSize+mime / link):
+ *    Cảnh báo đỏ ngay khi 2 bài nộp dùng chung 1 tệp ảnh/âm thanh/video (kể cả khác tên file, khác môn, khác ngày).
+ * 2. Trùng nội dung văn bản / sơ đồ tư duy (keywords / mindmap):
+ *    - Loại trừ tên bài học / chủ đề và từ khóa chung của nhiệm vụ trước khi tính % giống nhau.
+ *    - Chỉ so sánh khi phần nội dung sau loại trừ đạt tối thiểu 80 ký tự.
+ *    - >= 90%: cảnh báo đỏ "Trùng văn bản"; 80%–89%: tham khảo nhẹ "Giống nhiều ý chính"; < 80%: hợp lệ bình thường.
  */
 export function computeGlobalDuplicateAnalysis(
   allSubmissions: Submission[],
@@ -516,6 +605,7 @@ export function computeGlobalDuplicateAnalysis(
   const duplicatePairs: DuplicatePair[] = [];
   const multiSubjectReuseGroups: MultiSubjectReuseGroup[] = [];
   const profiles = new Map<string, TextProfile>();
+  const taskExclusionMap = buildTaskExclusionMap(allTasks);
 
   const getStudentSlotKey = (sub: Submission): string =>
     (sub.studentId || sub.studentCode || normalizeNameKey(sub.studentName) || sub.submissionId)
@@ -536,7 +626,8 @@ export function computeGlobalDuplicateAnalysis(
   const activeSubs = Array.from(latestBySlot.values());
 
   for (const sub of activeSubs) {
-    profiles.set(sub.submissionId, buildTextProfile(sub));
+    const taskKey = `${sub.date}__${normalizeSubjectKey(sub.subject)}`;
+    profiles.set(sub.submissionId, buildTextProfile(sub, taskExclusionMap.get(taskKey)));
     similarityMap[sub.submissionId] = [];
   }
 
@@ -650,8 +741,6 @@ export function computeGlobalDuplicateAnalysis(
       const pb = profiles.get(subB.submissionId)!;
 
       const fileRes = compareAttachments(subA, subB);
-      const textRes = computeTextSimilarity(pa, pb);
-
       const isCrossDate = !sameDate;
       const isCrossSubject = !sameSubject;
       const isRenamedFile = fileRes.matched && fileRes.isRenamed;
@@ -662,6 +751,7 @@ export function computeGlobalDuplicateAnalysis(
       let level: 'high' | 'medium' = 'medium';
       const tags: string[] = [];
       let fileMatchDetail: string | undefined;
+      let sharedKeywords: string[] = [];
 
       if (fileRes.matched) {
         finalScore = fileRes.score;
@@ -670,57 +760,56 @@ export function computeGlobalDuplicateAnalysis(
 
         if (sameStudent && sameDate && isCrossSubject) {
           reasonType = 'same_student_multi_subject';
-          reasonLabel = '1 HS dùng chung 1 ảnh cho nhiều môn trong ngày';
-          tags.push(reasonLabel, 'Trùng ảnh/tệp khác môn');
-          if (isRenamedFile) tags.push('Trùng ảnh/tệp khác tên file');
+          reasonLabel = 'Trùng tệp đính kèm';
+          tags.push('Trùng tệp đính kèm', '1 HS dùng chung cho nhiều môn trong ngày');
+          if (isRenamedFile) tags.push('Khác tên file');
         } else if (isCrossDate) {
           reasonType = 'file_cross_date';
-          reasonLabel = 'Trùng ảnh/tệp khác ngày';
-          tags.push('Trùng ảnh/tệp khác ngày');
-          if (isCrossSubject) tags.push('Trùng ảnh/tệp khác môn');
-          if (isRenamedFile) tags.push('Trùng ảnh/tệp khác tên file');
+          reasonLabel = 'Trùng tệp đính kèm';
+          tags.push('Trùng tệp đính kèm', 'Khác ngày');
+          if (isCrossSubject) tags.push('Khác môn');
+          if (isRenamedFile) tags.push('Khác tên file');
         } else if (isCrossSubject) {
           reasonType = 'file_cross_subject';
-          reasonLabel = 'Trùng ảnh/tệp khác môn';
-          tags.push('Trùng ảnh/tệp khác môn');
-          if (isRenamedFile) tags.push('Trùng ảnh/tệp khác tên file');
+          reasonLabel = 'Trùng tệp đính kèm';
+          tags.push('Trùng tệp đính kèm', 'Khác môn');
+          if (isRenamedFile) tags.push('Khác tên file');
         } else if (isRenamedFile) {
           reasonType = 'file_renamed';
-          reasonLabel = 'Trùng ảnh/tệp khác tên file';
-          tags.push('Trùng ảnh/tệp khác tên file');
+          reasonLabel = 'Trùng tệp đính kèm';
+          tags.push('Trùng tệp đính kèm', 'Khác tên file');
         } else {
           reasonType = 'file';
-          reasonLabel = 'Trùng lặp tệp đính kèm';
-          tags.push('Trùng lặp tệp đính kèm');
+          reasonLabel = 'Trùng tệp đính kèm';
+          tags.push('Trùng tệp đính kèm');
         }
       } else {
-        // Text / mindmap comparison
-        const enoughTextForCrossCheck =
-          pa.normalizedFull.length >= 16 && pb.normalizedFull.length >= 16;
+        // Mechanism 2: Text / mindmap comparison (only when remaining content >= 80 chars after excluding topic & task keywords)
+        const meetsMinLength =
+          pa.normalizedFull.length >= MIN_TEXT_DUPLICATE_CHARS &&
+          pb.normalizedFull.length >= MIN_TEXT_DUPLICATE_CHARS;
 
-        if (sameDate && sameSubject && !sameStudent) {
-          if (textRes.score >= 85) {
-            finalScore = textRes.score;
-            reasonType = 'content';
-            reasonLabel = 'Trùng lặp nội dung';
-            level = 'high';
-            tags.push('Trùng lặp nội dung');
-          } else if (textRes.score >= 50) {
-            finalScore = textRes.score;
-            reasonType = 'similar';
-            reasonLabel = 'Tương đồng ý';
-            level = 'medium';
-            tags.push('Tương đồng ý');
-          } else {
-            continue;
-          }
-        } else if (enoughTextForCrossCheck && textRes.score >= 85) {
-          // Cross-date or cross-subject verbatim/near-verbatim copy
+        if (!meetsMinLength) {
+          continue;
+        }
+
+        const textRes = computeTextSimilarity(pa, pb);
+        sharedKeywords = textRes.sharedKeywords;
+
+        if (textRes.score >= HIGH_TEXT_DUPLICATE_SCORE) {
           finalScore = textRes.score;
           reasonType = 'content';
-          reasonLabel = 'Trùng lặp nội dung';
+          reasonLabel = 'Trùng văn bản';
           level = 'high';
-          tags.push('Trùng lặp nội dung');
+          tags.push('Trùng văn bản');
+          if (isCrossDate) tags.push('Khác ngày');
+          if (isCrossSubject) tags.push('Khác môn');
+        } else if (textRes.score >= MEDIUM_TEXT_SIMILARITY_SCORE) {
+          finalScore = textRes.score;
+          reasonType = 'similar';
+          reasonLabel = 'Giống nhiều ý chính';
+          level = 'medium';
+          tags.push('Giống nhiều ý chính (tham khảo nhẹ)');
           if (isCrossDate) tags.push('Khác ngày');
           if (isCrossSubject) tags.push('Khác môn');
         } else {
@@ -739,7 +828,7 @@ export function computeGlobalDuplicateAnalysis(
         reasonType,
         reasonLabel,
         tags,
-        sharedKeywords: textRes.sharedKeywords,
+        sharedKeywords,
         fileMatchDetail,
       });
 
@@ -754,7 +843,7 @@ export function computeGlobalDuplicateAnalysis(
         reasonType,
         reasonLabel,
         tags,
-        sharedKeywords: textRes.sharedKeywords,
+        sharedKeywords,
         fileMatchDetail,
       });
 
@@ -769,7 +858,7 @@ export function computeGlobalDuplicateAnalysis(
         reasonType,
         reasonLabel,
         tags,
-        sharedKeywords: textRes.sharedKeywords,
+        sharedKeywords,
         fileMatchDetail,
         isCrossDate,
         isCrossSubject,

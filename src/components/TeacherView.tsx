@@ -140,7 +140,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
   const [deletingTaskId, setDeletingTaskId] = useState<string | null>(null);
   const [dupScope, setDupScope] = useState<'date_related' | 'all_history'>('date_related');
   const [dupTypeFilter, setDupTypeFilter] = useState<
-    'all' | 'multi_subject' | 'cross_date' | 'cross_subject' | 'renamed' | 'content'
+    'all' | 'file' | 'multi_subject' | 'cross_date' | 'cross_subject' | 'renamed' | 'content'
   >('all');
 
   const daySubmissions = useMemo(
@@ -306,7 +306,15 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
   }, [duplicatePairs, dupScope, selectedDate]);
 
   const dupCounts = useMemo(() => {
+    const filePairs = scopedNonMultiPairs.filter(
+      (p) =>
+        p.reasonType === 'file' ||
+        p.reasonType === 'file_renamed' ||
+        p.reasonType === 'file_cross_subject' ||
+        p.reasonType === 'file_cross_date',
+    ).length;
     const multiSubject = scopedMultiGroups.length;
+    const file = filePairs + multiSubject;
     const crossDate = scopedNonMultiPairs.filter((p) => p.isCrossDate).length;
     const crossSubject =
       scopedNonMultiPairs.filter((p) => p.isCrossSubject).length + scopedMultiGroups.length;
@@ -318,6 +326,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
     ).length;
     return {
       total: multiSubject + scopedNonMultiPairs.length,
+      file,
       multiSubject,
       crossDate,
       crossSubject,
@@ -327,7 +336,12 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
   }, [scopedMultiGroups, scopedNonMultiPairs]);
 
   const visibleMultiGroups = useMemo(() => {
-    if (dupTypeFilter === 'all' || dupTypeFilter === 'multi_subject' || dupTypeFilter === 'cross_subject') {
+    if (
+      dupTypeFilter === 'all' ||
+      dupTypeFilter === 'file' ||
+      dupTypeFilter === 'multi_subject' ||
+      dupTypeFilter === 'cross_subject'
+    ) {
       return scopedMultiGroups;
     }
     if (dupTypeFilter === 'renamed') {
@@ -340,6 +354,14 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
     switch (dupTypeFilter) {
       case 'all':
         return scopedNonMultiPairs;
+      case 'file':
+        return scopedNonMultiPairs.filter(
+          (p) =>
+            p.reasonType === 'file' ||
+            p.reasonType === 'file_renamed' ||
+            p.reasonType === 'file_cross_subject' ||
+            p.reasonType === 'file_cross_date',
+        );
       case 'multi_subject':
         return [];
       case 'cross_date':
@@ -1197,14 +1219,25 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                   </button>
                   <button
                     type="button"
-                    onClick={() => setDupTypeFilter('multi_subject')}
+                    onClick={() => setDupTypeFilter('file')}
                     className={`rounded-lg px-2.5 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap tabular-nums ${
-                      dupTypeFilter === 'multi_subject'
+                      dupTypeFilter === 'file'
                         ? 'bg-rose-700 text-white'
                         : 'bg-rose-50 text-rose-800 hover:bg-rose-100'
                     }`}
                   >
-                    Dùng chung ảnh nhiều môn trong ngày ({dupCounts.multiSubject})
+                    Trùng tệp đính kèm ({dupCounts.file})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setDupTypeFilter('multi_subject')}
+                    className={`rounded-lg px-2.5 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap tabular-nums ${
+                      dupTypeFilter === 'multi_subject'
+                        ? 'bg-rose-800 text-white'
+                        : 'bg-rose-50 text-rose-800 hover:bg-rose-100'
+                    }`}
+                  >
+                    Dùng chung ảnh nhiều môn ({dupCounts.multiSubject})
                   </button>
                   <button
                     type="button"
@@ -1248,13 +1281,13 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                         : 'bg-blue-50 text-blue-800 hover:bg-blue-100'
                     }`}
                   >
-                    Nội dung chữ ({dupCounts.content})
+                    Trùng văn bản &amp; ý chính ({dupCounts.content})
                   </button>
                 </div>
 
                 {visibleMultiGroups.length === 0 && visibleDuplicatePairs.length === 0 ? (
                   <p className="text-xs text-slate-500">
-                    Đã rà soát mã nhận diện ảnh/tệp (SHA-256 &amp; vân tay ảnh bỏ qua tên file), dùng chung nhiều môn trong ngày và nội dung chữ chuẩn hóa Unicode NFC trên toàn bộ lịch sử: chưa phát hiện cảnh báo khớp bộ lọc.
+                    Đã rà soát tách biệt 2 cơ chế: (1) Trùng tệp đính kèm (SHA-256 / dung lượng / vân tay ảnh bỏ qua tên file) và (2) Trùng văn bản từ 80 ký tự trở lên sau khi loại trừ tên bài học &amp; từ khóa chung (cảnh báo đỏ ≥ 90%, tham khảo nhẹ 80%–89%). Chưa phát hiện cặp nào khớp bộ lọc.
                   </p>
                 ) : (
                   <div className="divide-y divide-slate-100 rounded-xl border border-slate-200 overflow-hidden">
@@ -1266,16 +1299,18 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                       >
                         <div className="min-w-0 space-y-1">
                           <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-sm font-bold text-slate-900">
-                            <span className="text-rose-700">{group.reasonLabel}</span>
+                            <span className="text-rose-700">
+                              Trùng tệp đính kèm ({group.score}%)
+                            </span>
                             <span aria-hidden="true" className="text-slate-400">·</span>
-                            <span className="font-mono text-xs text-rose-700 tabular-nums">
-                              {group.matchedSubjectCount}/{group.totalDayTaskCount} môn ({group.score}%)
+                            <span className="text-xs font-semibold text-rose-800">
+                              {group.reasonLabel} ({group.matchedSubjectCount}/{group.totalDayTaskCount} môn)
                             </span>
                             {group.hasRenamedFiles && (
                               <>
                                 <span aria-hidden="true" className="text-slate-400">·</span>
                                 <span className="text-xs font-semibold text-violet-700">
-                                  Trùng ảnh/tệp khác tên file
+                                  Khác tên file
                                 </span>
                               </>
                             )}
@@ -1289,7 +1324,10 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                               Các môn:{' '}
                               <span className="font-semibold text-blue-700">
                                 {group.submissions
-                                  .map((s) => `${s.subject}${s.fileName ? ` (${s.fileName})` : ''}`)
+                                  .map(
+                                    (s) =>
+                                      `${s.subject} (${formatTimeShort(s.submittedAt) || 'chưa rõ giờ'}${s.fileName ? ` · ${s.fileName}` : ''})`,
+                                  )
                                   .join(', ')}
                               </span>
                             </span>
@@ -1312,77 +1350,81 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                     ))}
 
                     {/* Cross-student / cross-date / cross-subject / content duplicate pairs */}
-                    {visibleDuplicatePairs.map((pair) => (
-                      <div
-                        key={pair.pairId}
-                        className={`flex flex-col gap-2.5 px-3.5 py-3 sm:flex-row sm:items-center sm:justify-between ${
-                          pair.level === 'high' ? 'bg-rose-50/50' : 'bg-amber-50/40'
-                        }`}
-                      >
-                        <div className="min-w-0 space-y-1">
-                          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-sm font-bold text-slate-900">
-                            <span>{pair.subA.studentName}</span>
-                            <span className="text-slate-400">↔</span>
-                            <span>{pair.subB.studentName}</span>
-                            <span
-                              className={`font-mono text-xs tabular-nums ${
-                                pair.level === 'high' ? 'text-rose-700' : 'text-amber-700'
-                              }`}
-                            >
-                              ({pair.score}%)
-                            </span>
-                            <span aria-hidden="true" className="text-slate-400">·</span>
-                            <span
-                              className={`text-xs font-bold ${
-                                pair.level === 'high' ? 'text-rose-700' : 'text-amber-800'
-                              }`}
-                            >
-                              {pair.tags.join(' · ')}
-                            </span>
+                    {visibleDuplicatePairs.map((pair) => {
+                      const extraTags = pair.tags.filter(
+                        (t) =>
+                          t !== pair.reasonLabel &&
+                          t !== 'Giống nhiều ý chính (tham khảo nhẹ)',
+                      );
+                      const timeA = formatTimeShort(pair.subA.submittedAt);
+                      const timeB = formatTimeShort(pair.subB.submittedAt);
+
+                      return (
+                        <div
+                          key={pair.pairId}
+                          className={`flex flex-col gap-2.5 px-3.5 py-3 sm:flex-row sm:items-center sm:justify-between ${
+                            pair.level === 'high' ? 'bg-rose-50/50' : 'bg-amber-50/40'
+                          }`}
+                        >
+                          <div className="min-w-0 space-y-1">
+                            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-sm font-bold text-slate-900">
+                              <span
+                                className={
+                                  pair.level === 'high' ? 'text-rose-700' : 'text-amber-800'
+                                }
+                              >
+                                {pair.reasonLabel} ({pair.score}%)
+                              </span>
+                              {pair.level === 'medium' && (
+                                <span className="text-xs font-medium text-amber-700">
+                                  · Tham khảo nhẹ
+                                </span>
+                              )}
+                              {extraTags.length > 0 && (
+                                <>
+                                  <span aria-hidden="true" className="text-slate-400">·</span>
+                                  <span className="text-xs font-semibold text-slate-700">
+                                    {extraTags.join(' · ')}
+                                  </span>
+                                </>
+                              )}
+                            </div>
+
+                            <p className="text-xs text-slate-800 tabular-nums">
+                              <span className="font-bold text-slate-900">{pair.subA.studentName}</span>
+                              <span className="text-slate-600">
+                                {' '}
+                                (nộp {timeA || '—'} · {formatDateVi(pair.subA.date)} · {pair.subA.subject})
+                              </span>
+                              <span className="mx-1.5 font-bold text-slate-400">↔</span>
+                              <span className="font-bold text-slate-900">{pair.subB.studentName}</span>
+                              <span className="text-slate-600">
+                                {' '}
+                                (nộp {timeB || '—'} · {formatDateVi(pair.subB.date)} · {pair.subB.subject})
+                              </span>
+                            </p>
+
+                            {(pair.fileMatchDetail || pair.sharedKeywords.length > 0) && (
+                              <p className="text-[11px] text-slate-600">
+                                {pair.fileMatchDetail || `Ý trùng (ngoài từ khóa nhiệm vụ): ${pair.sharedKeywords.slice(0, 4).join(', ')}`}
+                              </p>
+                            )}
                           </div>
 
-                          {pair.isCrossDate ? (
-                            <p className="text-xs text-slate-700 tabular-nums">
-                              <span className="font-semibold text-rose-800">Trước đó:</span> Ngày{' '}
-                              {formatDateVi(pair.subA.date)} · Môn {pair.subA.subject} · Học sinh{' '}
-                              {pair.subA.studentName}
-                              <span aria-hidden="true"> | </span>
-                              <span className="font-semibold text-slate-900">Nộp lại:</span> Ngày{' '}
-                              {formatDateVi(pair.subB.date)} · Môn {pair.subB.subject} · Học sinh{' '}
-                              {pair.subB.studentName}
-                            </p>
-                          ) : (
-                            <p className="text-xs text-slate-700 tabular-nums">
-                              <span className="font-semibold text-blue-700">
-                                {pair.subA.subject === pair.subB.subject
-                                  ? pair.subA.subject
-                                  : `${pair.subA.subject} ↔ ${pair.subB.subject}`}
-                              </span>
-                              <span aria-hidden="true"> · </span>
-                              <span>Ngày {formatDateVi(pair.date)}</span>
-                            </p>
-                          )}
-
-                          {(pair.fileMatchDetail || pair.sharedKeywords.length > 0) && (
-                            <p className="text-[11px] text-slate-600">
-                              {pair.fileMatchDetail || `Ý trùng: ${pair.sharedKeywords.slice(0, 4).join(', ')}`}
-                            </p>
-                          )}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setComparingMultiGroup(null);
+                              setComparingPair(pair);
+                            }}
+                            className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-800 transition-colors hover:bg-slate-50 whitespace-nowrap"
+                          >
+                            <Columns2 className="h-3.5 w-3.5 text-blue-700" />
+                            So sánh song song
+                          </button>
                         </div>
-
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setComparingMultiGroup(null);
-                            setComparingPair(pair);
-                          }}
-                          className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-800 transition-colors hover:bg-slate-50 whitespace-nowrap"
-                        >
-                          <Columns2 className="h-3.5 w-3.5 text-blue-700" />
-                          So sánh song song
-                        </button>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </div>
