@@ -37,11 +37,13 @@ export interface Submission {
   date: string; // YYYY-MM-DD
   subject: string;
   studentId: string;
+  studentCode?: string;
   studentName: string;
   type: SubmissionType;
   mindmapBranches: MindmapBranch[];
   keywords: string; // Concise main points/keywords for comparison
   mediaUrl?: string; // Google Drive / remote URL returned by GAS or pasted video link
+  driveFileUrl?: string; // Alias from BaiNop Google Sheet column
   localPreviewKey?: string; // IndexedDB key or data URL for local preview before sync
   fileName?: string;
   mimeType?: string;

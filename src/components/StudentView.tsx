@@ -27,7 +27,12 @@ import {
   SubmissionType,
 } from '../types';
 import { EncodedMedia, prepareFileForUpload, prepareImageForUpload } from '../utils/media';
-import { formatDateVi, formatTimeShort } from '../utils/vietnamese';
+import {
+  doesSubmissionBelongToStudent,
+  formatDateVi,
+  formatTimeShort,
+  normalizeSubjectKey,
+} from '../utils/vietnamese';
 import { AudioRecorder } from './AudioRecorder';
 import { MediaPreview } from './MediaPreview';
 import { MindmapEditor } from './MindmapEditor';
@@ -76,24 +81,46 @@ export const StudentView: React.FC<StudentViewProps> = ({
     [tasks, selectedDate],
   );
 
+  const studentDaySubsList = useMemo(() => {
+    if (!activeStudent) return [];
+    return submissions.filter(
+      (sub) => sub.date === selectedDate && doesSubmissionBelongToStudent(sub, activeStudent),
+    );
+  }, [submissions, selectedDate, activeStudent]);
+
   const studentDaySubmissions = useMemo(() => {
     const map = new Map<string, Submission>();
-    if (!activeStudent) return map;
-    for (const sub of submissions) {
-      if (sub.date === selectedDate && sub.studentId === activeStudent.id) {
-        const key = sub.subject.toLowerCase();
-        if (!map.has(key)) {
-          map.set(key, sub);
-        }
+    for (const sub of studentDaySubsList) {
+      const key = normalizeSubjectKey(sub.subject);
+      if (!map.has(key)) {
+        map.set(key, sub);
       }
     }
     return map;
-  }, [submissions, selectedDate, activeStudent]);
+  }, [studentDaySubsList]);
+
+  const extraStudentSubs = useMemo(() => {
+    const taskSubjectKeys = new Set(dayTasks.map((t) => normalizeSubjectKey(t.subject)));
+    return studentDaySubsList.filter((s) => !taskSubjectKeys.has(normalizeSubjectKey(s.subject)));
+  }, [studentDaySubsList, dayTasks]);
+
+  const recentAvailableDates = useMemo(() => {
+    const set = new Set<string>();
+    for (const t of tasks) {
+      if (t.date) set.add(t.date);
+    }
+    for (const s of submissions) {
+      if (s.date && activeStudent && doesSubmissionBelongToStudent(s, activeStudent)) {
+        set.add(s.date);
+      }
+    }
+    return Array.from(set).sort((a, b) => b.localeCompare(a)).slice(0, 5);
+  }, [tasks, submissions, activeStudent]);
 
   const completedCount = useMemo(() => {
     let count = 0;
     for (const t of dayTasks) {
-      if (studentDaySubmissions.has(t.subject.toLowerCase())) count++;
+      if (studentDaySubmissions.has(normalizeSubjectKey(t.subject))) count++;
     }
     return count;
   }, [dayTasks, studentDaySubmissions]);
@@ -123,7 +150,7 @@ export const StudentView: React.FC<StudentViewProps> = ({
   };
 
   const openSubmitModal = (task: StudyTask, presetBranches?: MindmapBranch[]) => {
-    const existing = studentDaySubmissions.get(task.subject.toLowerCase());
+    const existing = studentDaySubmissions.get(normalizeSubjectKey(task.subject));
     setActiveSubmitTask(task);
     setFormError(null);
 
@@ -246,6 +273,7 @@ export const StudentView: React.FC<StudentViewProps> = ({
           date: selectedDate,
           subject: activeSubmitTask.subject,
           studentId: activeStudent.id,
+          studentCode: activeStudent.studentCode || activeStudent.id,
           studentName: activeStudent.name,
           type: subType,
           mindmapBranches: cleanedBranches,
@@ -349,7 +377,9 @@ export const StudentView: React.FC<StudentViewProps> = ({
           <span className="tabular-nums">
             {dayTasks.length > 0
               ? `Đã nộp ${completedCount}/${dayTasks.length} môn (${progressPct}%)`
-              : 'Chưa có môn nào được giao trong ngày này'}
+              : studentDaySubsList.length > 0
+                ? `Đã ghi nhận ${studentDaySubsList.length} bài nộp trong ngày này`
+                : 'Chưa có môn nào được giao trong ngày này'}
           </span>
         </div>
       </section>
@@ -368,7 +398,7 @@ export const StudentView: React.FC<StudentViewProps> = ({
       )}
 
       {/* Daily Tasks List */}
-      {dayTasks.length === 0 ? (
+      {dayTasks.length === 0 && extraStudentSubs.length === 0 ? (
         <div className="rounded-2xl border border-dashed border-slate-300 bg-white px-6 py-12 text-center">
           <BookOpen className="mx-auto h-9 w-9 text-slate-400" />
           <h3 className="mt-3 text-base font-bold text-slate-900">
@@ -377,11 +407,26 @@ export const StudentView: React.FC<StudentViewProps> = ({
           <p className="mt-1 text-sm text-slate-500">
             Em có thể đổi ngày khác hoặc đợi giáo viên chủ nhiệm thêm môn cần ôn và bấm Đồng bộ.
           </p>
+          {recentAvailableDates.length > 0 && (
+            <div className="mt-4 flex flex-wrap items-center justify-center gap-1.5">
+              <span className="text-xs text-slate-500">Ngày có bài:</span>
+              {recentAvailableDates.map((d) => (
+                <button
+                  key={d}
+                  type="button"
+                  onClick={() => onSelectDate(d)}
+                  className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-semibold text-blue-700 hover:bg-blue-50 tabular-nums"
+                >
+                  {d.slice(8, 10)}/{d.slice(5, 7)}/{d.slice(0, 4)}
+                </button>
+              ))}
+            </div>
+          )}
         </div>
       ) : (
         <div className="space-y-4">
           {dayTasks.map((task) => {
-            const sub = studentDaySubmissions.get(task.subject.toLowerCase());
+            const sub = studentDaySubmissions.get(normalizeSubjectKey(task.subject));
             const isSuggestionOpen = openSuggestionTaskId === task.taskId;
             const suggestionBranches = getEffectiveSuggestion(task);
             const isTeacherProvided = task.suggestedMindmap && task.suggestedMindmap.length > 0;
@@ -517,6 +562,48 @@ export const StudentView: React.FC<StudentViewProps> = ({
               </article>
             );
           })}
+
+          {extraStudentSubs.length > 0 && (
+            <section className="rounded-2xl border border-teal-200 bg-white p-4 sm:p-6 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
+                <div>
+                  <p className="text-xs font-semibold text-teal-700">Dữ liệu đã ghi nhận trên Google Sheets</p>
+                  <h3 className="text-base font-bold text-slate-900">
+                    Bài nộp của {activeStudent?.name} ngày {formatDateVi(selectedDate)} ({extraStudentSubs.length} bài)
+                  </h3>
+                </div>
+              </div>
+              <div className="space-y-4">
+                {extraStudentSubs.map((sub) => (
+                  <div
+                    key={sub.submissionId}
+                    className="rounded-xl border border-slate-200 bg-slate-50/50 p-4 space-y-3"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <span className="font-bold text-blue-700">{sub.subject}</span>
+                      <span className="inline-flex items-center gap-1 font-semibold text-emerald-700 tabular-nums">
+                        <CheckCircle2 className="h-3.5 w-3.5" />
+                        Đã nộp {sub.submittedAt ? `lúc ${formatTimeShort(sub.submittedAt)}` : ''}
+                      </span>
+                    </div>
+                    <MediaPreview submission={sub} />
+                    {sub.keywords && (
+                      <p className="text-xs text-slate-700">
+                        <strong>Từ khóa chính:</strong> {sub.keywords}
+                      </p>
+                    )}
+                    {sub.mindmapBranches.length > 0 && (
+                      <MindmapViewer
+                        centerTitle={`${sub.subject} — ${activeStudent?.name}`}
+                        branches={sub.mindmapBranches}
+                        compact
+                      />
+                    )}
+                  </div>
+                ))}
+              </div>
+            </section>
+          )}
         </div>
       )}
 

@@ -4,6 +4,7 @@ import {
   MindmapBranch,
   MultiSubjectReuseGroup,
   SimilarityMatch,
+  Student,
   StudyTask,
   Submission,
 } from '../types';
@@ -35,6 +36,123 @@ export function normalizeTextForComparison(input: string): string {
     .replace(/[\p{P}\p{S}]+/gu, ' ')
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+/**
+ * Chuẩn hóa tên học sinh (bỏ dấu, chữ thường, bỏ ký tự đặc biệt, gộp khoảng trắng)
+ * để khớp linh hoạt khi studentCode trống hoặc có sai lệch dấu/khoảng trắng.
+ */
+export function normalizeNameKey(name?: string): string {
+  if (!name) return '';
+  return stripVietnameseTones(name)
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * Chuẩn hóa tên môn học (bỏ dấu, chữ thường, đồng nhất i/y như Vật lí <-> Vật lý, Địa lí <-> Địa lý).
+ */
+export function normalizeSubjectKey(subject?: string): string {
+  if (!subject) return '';
+  return stripVietnameseTones(subject)
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/\bly\b/g, 'li')
+    .replace(/\bmy\b/g, 'mi')
+    .replace(/\bky\b/g, 'ki');
+}
+
+function getStudentCandidateCodes(sub: Pick<Submission, 'studentId' | 'studentCode'>): string[] {
+  const raw = [sub.studentCode, sub.studentId]
+    .map((v) => String(v || '').trim().toLowerCase())
+    .filter(Boolean);
+  return Array.from(new Set(raw));
+}
+
+function normalizeCompactCode(code: string): string {
+  const m = code.match(/^([a-z]*)0*(\d+)$/i);
+  if (m) {
+    return `${m[1].toLowerCase()}${Number(m[2])}`;
+  }
+  return code.replace(/[^a-z0-9]/gi, '').toLowerCase();
+}
+
+export function doesSubmissionBelongToStudent(
+  sub: Pick<Submission, 'studentId' | 'studentCode' | 'studentName'>,
+  student: Student,
+): boolean {
+  const codes = getStudentCandidateCodes(sub);
+  const stCodes = [student.studentCode, student.id]
+    .map((v) => String(v || '').trim().toLowerCase())
+    .filter(Boolean);
+
+  for (const c of codes) {
+    if (stCodes.includes(c)) return true;
+  }
+
+  const subNameKey = normalizeNameKey(sub.studentName);
+  const stNameKey = normalizeNameKey(student.studentName || student.name);
+  if (subNameKey && stNameKey && subNameKey === stNameKey) {
+    return true;
+  }
+
+  // Fallback compact code (e.g. HS1 <-> HS01 or 1 <-> HS01) only when name doesn't conflict
+  if (codes.length > 0) {
+    const stCompact = new Set(stCodes.map(normalizeCompactCode));
+    const sttStr = String(student.stt);
+    for (const c of codes) {
+      const cc = normalizeCompactCode(c);
+      if (stCompact.has(cc) || cc === sttStr) {
+        if (!subNameKey || !stNameKey || subNameKey === stNameKey || subNameKey === c) {
+          return true;
+        }
+      }
+    }
+  }
+
+  return false;
+}
+
+export function findMatchingStudent(
+  sub: Pick<Submission, 'studentId' | 'studentCode' | 'studentName'>,
+  students: Student[],
+): Student | null {
+  const codes = getStudentCandidateCodes(sub);
+  // 1. Exact code / id match
+  if (codes.length > 0) {
+    for (const st of students) {
+      const stCodes = [st.studentCode, st.id]
+        .map((v) => String(v || '').trim().toLowerCase())
+        .filter(Boolean);
+      if (codes.some((c) => stCodes.includes(c))) {
+        return st;
+      }
+    }
+  }
+
+  // 2. Normalized Vietnamese name match (accent-insensitive, case-insensitive, whitespace-collapsed)
+  const subNameKey = normalizeNameKey(sub.studentName);
+  if (subNameKey) {
+    for (const st of students) {
+      const stNameKey = normalizeNameKey(st.studentName || st.name);
+      if (stNameKey && stNameKey === subNameKey) {
+        return st;
+      }
+    }
+  }
+
+  // 3. Compact code fallback (e.g., "HS1" -> "HS01", "5" -> STT 5) when name doesn't contradict
+  if (codes.length > 0) {
+    for (const st of students) {
+      if (doesSubmissionBelongToStudent(sub, st)) {
+        return st;
+      }
+    }
+  }
+
+  return null;
 }
 
 export function extractSubmissionTextParts(sub: Submission): string[] {
@@ -268,8 +386,8 @@ export function compareAttachments(a: Submission, b: Submission): AttachmentMatc
   }
 
   // 4. Identical Drive/YouTube/video link
-  const linkA = extractCanonicalLinkKey(a.videoLink || a.mediaUrl);
-  const linkB = extractCanonicalLinkKey(b.videoLink || b.mediaUrl);
+  const linkA = extractCanonicalLinkKey(a.videoLink || a.mediaUrl || a.driveFileUrl);
+  const linkB = extractCanonicalLinkKey(b.videoLink || b.mediaUrl || b.driveFileUrl);
   if (linkA && linkB && linkA === linkB) {
     return {
       matched: true,
@@ -399,13 +517,18 @@ export function computeGlobalDuplicateAnalysis(
   const multiSubjectReuseGroups: MultiSubjectReuseGroup[] = [];
   const profiles = new Map<string, TextProfile>();
 
-  // Keep latest submission per (studentId, date, subject) to avoid stale duplicates from same slot
+  const getStudentSlotKey = (sub: Submission): string =>
+    (sub.studentId || sub.studentCode || normalizeNameKey(sub.studentName) || sub.submissionId)
+      .trim()
+      .toLowerCase();
+
+  // Keep latest submission per (studentKey, date, subjectKey) to avoid stale duplicates from same slot
   const latestBySlot = new Map<string, Submission>();
   const sorted = [...allSubmissions].sort(
     (a, b) => new Date(b.submittedAt).getTime() - new Date(a.submittedAt).getTime(),
   );
   for (const sub of sorted) {
-    const slotKey = `${sub.studentId}__${sub.date}__${sub.subject.trim().toLowerCase()}`;
+    const slotKey = `${getStudentSlotKey(sub)}__${sub.date}__${normalizeSubjectKey(sub.subject)}`;
     if (!latestBySlot.has(slotKey)) {
       latestBySlot.set(slotKey, sub);
     }
@@ -421,7 +544,7 @@ export function computeGlobalDuplicateAnalysis(
   const byStudentDay = new Map<string, Submission[]>();
   for (const sub of activeSubs) {
     if (sub.type === 'mindmap') continue;
-    const key = `${sub.studentId}__${sub.date}`;
+    const key = `${getStudentSlotKey(sub)}__${sub.date}`;
     const arr = byStudentDay.get(key) || [];
     arr.push(sub);
     byStudentDay.set(key, arr);
@@ -442,7 +565,7 @@ export function computeGlobalDuplicateAnalysis(
     const edgeDetails = new Map<string, AttachmentMatchInfo>();
     for (let i = 0; i < subs.length; i++) {
       for (let j = i + 1; j < subs.length; j++) {
-        if (subs[i].subject.toLowerCase() === subs[j].subject.toLowerCase()) continue;
+        if (normalizeSubjectKey(subs[i].subject) === normalizeSubjectKey(subs[j].subject)) continue;
         const att = compareAttachments(subs[i], subs[j]);
         if (att.matched) {
           union(i, j);
@@ -516,9 +639,9 @@ export function computeGlobalDuplicateAnalysis(
       const rawB = activeSubs[j];
       const [subA, subB] = compareOrderChronological(rawA, rawB);
 
-      const sameStudent = subA.studentId === subB.studentId;
+      const sameStudent = getStudentSlotKey(subA) === getStudentSlotKey(subB);
       const sameDate = subA.date === subB.date;
-      const sameSubject = subA.subject.trim().toLowerCase() === subB.subject.trim().toLowerCase();
+      const sameSubject = normalizeSubjectKey(subA.subject) === normalizeSubjectKey(subB.subject);
 
       // Never compare identical slot
       if (sameStudent && sameDate && sameSubject) continue;
@@ -681,8 +804,10 @@ export function extractGoogleDriveFileId(url?: string): string | null {
   if (!url) return null;
   const patterns = [
     /drive\.google\.com\/file\/d\/([a-zA-Z0-9_-]+)/,
+    /docs\.google\.com\/(?:file|document|spreadsheets|presentation)\/d\/([a-zA-Z0-9_-]+)/,
     /drive\.google\.com\/open\?id=([a-zA-Z0-9_-]+)/,
     /drive\.google\.com\/uc\?.*id=([a-zA-Z0-9_-]+)/,
+    /drive\.google\.com\/thumbnail\?.*id=([a-zA-Z0-9_-]+)/,
     /lh3\.googleusercontent\.com\/d\/([a-zA-Z0-9_-]+)/,
   ];
   for (const re of patterns) {

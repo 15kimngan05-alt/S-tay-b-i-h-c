@@ -20,7 +20,7 @@ import {
   removeLocalMediaBlob,
   saveLocalMediaBlob,
 } from '../utils/media';
-import { stripVietnameseTones } from '../utils/vietnamese';
+import { normalizeNameKey, normalizeSubjectKey, stripVietnameseTones } from '../utils/vietnamese';
 
 export const GAS_WEB_APP_URL =
   'https://script.google.com/macros/s/AKfycbyac0eyWGMFPXwkBa4_jjVVImCgRqJWmnjZLcZ3Cx4umn8a97WKJN7duErqG1_r9N7y/exec';
@@ -50,13 +50,28 @@ function safeParseJson<T>(raw: unknown, fallback: T): T {
   return raw as T;
 }
 
-function normalizeIsoDate(raw: unknown): string {
-  const s = String(raw || '').trim();
+export function normalizeIsoDate(raw: unknown): string {
+  let s = String(raw || '').trim();
   if (!s) return '';
-  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
-  if (/^\d{4}-\d{2}-\d{2}/.test(s) && !s.includes('T')) {
-    return s.slice(0, 10);
+  if (s.startsWith("'")) s = s.slice(1).trim();
+
+  // YYYY-MM-DD or YYYY/MM/DD without ISO 'T'
+  const ymdMatch = s.match(/^(\d{4})[/-](\d{1,2})[/-](\d{1,2})(?:\s.*)?$/);
+  if (ymdMatch && !s.includes('T')) {
+    return `${ymdMatch[1]}-${ymdMatch[2].padStart(2, '0')}-${ymdMatch[3].padStart(2, '0')}`;
   }
+
+  // Vietnamese DD/MM/YYYY or DD-MM-YYYY
+  const dmyMatch = s.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{4})(?:\s.*)?$/);
+  if (dmyMatch) {
+    const first = Number(dmyMatch[1]);
+    const second = Number(dmyMatch[2]);
+    const year = dmyMatch[3];
+    const day = second > 12 ? second : first;
+    const month = second > 12 ? first : second;
+    return `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+  }
+
   // If Google Sheets serialized a date cell as ISO UTC timestamp (e.g. ...T17:00:00.000Z),
   // convert to local calendar YYYY-MM-DD so UTC+7 dates do not shift backward by 1 day.
   const dt = new Date(s);
@@ -399,44 +414,202 @@ function normalizeTasks(raw: unknown): StudyTask[] {
     .filter((x): x is StudyTask => x !== null);
 }
 
-function normalizeSubmissions(raw: unknown): Submission[] {
+function pickSubmissionField(
+  obj: Record<string, unknown>,
+  objLower: Record<string, unknown>,
+  keys: string[],
+): unknown {
+  for (const k of keys) {
+    const direct = obj[k];
+    if (direct !== undefined && direct !== null && String(direct).trim() !== '') {
+      return direct;
+    }
+    const lowerVal = objLower[k.toLowerCase()];
+    if (lowerVal !== undefined && lowerVal !== null && String(lowerVal).trim() !== '') {
+      return lowerVal;
+    }
+  }
+  return undefined;
+}
+
+function inferNormalizedSubmissionType(
+  rawType: unknown,
+  mimeType: string | undefined,
+  fileName: string | undefined,
+  mediaUrl: string | undefined,
+  videoLink: string | undefined,
+  mindmapBranches: MindmapBranch[],
+): SubmissionType {
+  const t = String(rawType || '').trim().toLowerCase();
+  const mime = (mimeType || '').toLowerCase();
+  const fname = (fileName || '').toLowerCase();
+
+  if (t === 'image' || t === 'audio' || t === 'video') {
+    return t;
+  }
+  if (t === 'mindmap' && (mindmapBranches.length > 0 || (!mediaUrl && !videoLink))) {
+    return 'mindmap';
+  }
+  if (mime.startsWith('image/') || /\.(jpg|jpeg|png|webp|gif|bmp|heic|heif)$/i.test(fname)) {
+    return 'image';
+  }
+  if (mime.startsWith('audio/') || /\.(mp3|m4a|wav|ogg|aac|flac)$/i.test(fname)) {
+    return 'audio';
+  }
+  if (mime.startsWith('video/') || /\.(mp4|mov|avi|mkv|m4v|3gp)$/i.test(fname) || videoLink) {
+    return 'video';
+  }
+  if (mime.includes('webm') || /\.webm$/i.test(fname)) {
+    return 'audio';
+  }
+  if (mediaUrl && mindmapBranches.length === 0) {
+    return 'image';
+  }
+  return 'mindmap';
+}
+
+export function normalizeSubmissions(
+  raw: unknown,
+  preserveLocalFields = false,
+): Submission[] {
   const parsed = safeParseJson<unknown>(raw, []);
   if (!Array.isArray(parsed)) return [];
   return parsed
-    .map((item) => {
+    .map((item, idx): Submission | null => {
       if (!item || typeof item !== 'object') return null;
       const obj = item as Record<string, unknown>;
-      const submissionId = String(obj.submissionId || obj.id || '').trim();
-      const date = normalizeIsoDate(obj.date);
-      const subject = String(obj.subject || '').trim();
-      const studentId = String(obj.studentId || '').trim();
-      if (!submissionId || !date || !subject || !studentId) return null;
-      const rawType = String(obj.type || 'mindmap').toLowerCase();
-      const type: SubmissionType =
-        rawType === 'image' || rawType === 'audio' || rawType === 'video' ? rawType : 'mindmap';
-      const parsedFileSize = Number(obj.fileSize);
+      const objLower: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(obj)) {
+        objLower[k.toLowerCase()] = v;
+      }
+
+      const rawSubmittedAt = pickSubmissionField(obj, objLower, [
+        'submittedAt',
+        'createdAt',
+        'timestamp',
+        'updatedAt',
+      ]);
+      const submittedAt = rawSubmittedAt
+        ? String(rawSubmittedAt).trim()
+        : new Date().toISOString();
+
+      const rawDate = pickSubmissionField(obj, objLower, ['date', 'ngay', 'studyDate']);
+      const date = normalizeIsoDate(rawDate) || normalizeIsoDate(submittedAt);
+
+      const subject =
+        String(
+          pickSubmissionField(obj, objLower, ['subject', 'mon', 'monHoc', 'subjectName']) || '',
+        ).trim() || 'Chưa rõ môn';
+
+      const studentCode = String(
+        pickSubmissionField(obj, objLower, ['studentCode', 'code', 'maHS', 'maHocSinh']) || '',
+      ).trim();
+      const studentId = String(
+        pickSubmissionField(obj, objLower, ['studentId', 'idHS']) || studentCode || '',
+      ).trim();
+      const studentName = String(
+        pickSubmissionField(obj, objLower, [
+          'studentName',
+          'name',
+          'hoTen',
+          'hoVaTen',
+          'tenHS',
+          'fullName',
+        ]) ||
+          studentCode ||
+          studentId ||
+          '',
+      ).trim();
+
+      // Do NOT drop rows solely because studentCode, taskId, fileName, driveFileUrl, or mindmapJson is empty.
+      if (!date || (!studentName && !studentCode && !studentId)) return null;
+
+      const rawId = String(
+        pickSubmissionField(obj, objLower, ['submissionId', 'id']) || '',
+      ).trim();
+      const studentSlug =
+        stripVietnameseTones(studentCode || studentId || studentName).replace(/[^a-z0-9]/g, '') ||
+        'hs';
+      const subjectSlug = stripVietnameseTones(subject).replace(/[^a-z0-9]/g, '') || 'mon';
+      const tsSlug = submittedAt.replace(/[^a-zA-Z0-9]/g, '').slice(-10) || String(idx);
+      const submissionId = rawId || `sub_${date}_${subjectSlug}_${studentSlug}_${idx}_${tsSlug}`;
+
+      const mindmapBranches = normalizeBranches(
+        pickSubmissionField(obj, objLower, ['mindmapBranches', 'mindmapJson', 'mindmap']),
+      );
+      const driveFileUrlRaw = String(
+        pickSubmissionField(obj, objLower, ['driveFileUrl', 'driveUrl', 'fileUrl']) || '',
+      ).trim();
+      const mediaUrlRaw = String(
+        pickSubmissionField(obj, objLower, [
+          'mediaUrl',
+          'driveFileUrl',
+          'fileUrl',
+          'driveUrl',
+          'url',
+        ]) || '',
+      ).trim();
+      const mediaUrl = mediaUrlRaw || driveFileUrlRaw || undefined;
+      const driveFileUrl = driveFileUrlRaw || mediaUrlRaw || undefined;
+      const videoLink =
+        String(pickSubmissionField(obj, objLower, ['videoLink', 'videoUrl']) || '').trim() ||
+        undefined;
+      const fileName =
+        String(pickSubmissionField(obj, objLower, ['fileName', 'tenTep']) || '').trim() ||
+        undefined;
+      const mimeType =
+        String(pickSubmissionField(obj, objLower, ['mimeType']) || '').trim() || undefined;
+
+      const type = inferNormalizedSubmissionType(
+        pickSubmissionField(obj, objLower, ['type', 'loai', 'format']),
+        mimeType,
+        fileName,
+        mediaUrl,
+        videoLink,
+        mindmapBranches,
+      );
+
+      const parsedFileSize = Number(pickSubmissionField(obj, objLower, ['fileSize']));
+      const parsedDuration = Number(pickSubmissionField(obj, objLower, ['durationSec']));
+      const rawSync = String(obj.syncStatus || '').toLowerCase();
+      const syncStatus: Submission['syncStatus'] =
+        preserveLocalFields && (rawSync === 'pending' || rawSync === 'error') ? rawSync : 'synced';
+
       return {
         submissionId,
-        taskId: obj.taskId ? String(obj.taskId) : undefined,
+        taskId:
+          String(pickSubmissionField(obj, objLower, ['taskId']) || '').trim() || undefined,
         date,
         subject,
         studentId,
-        studentName: String(obj.studentName || studentId),
+        studentCode: studentCode || undefined,
+        studentName,
         type,
-        mindmapBranches: normalizeBranches(obj.mindmapBranches),
-        keywords: String(obj.keywords || ''),
-        mediaUrl: obj.mediaUrl ? String(obj.mediaUrl) : obj.fileUrl ? String(obj.fileUrl) : undefined,
-        fileName: obj.fileName ? String(obj.fileName) : undefined,
-        mimeType: obj.mimeType ? String(obj.mimeType) : undefined,
+        mindmapBranches,
+        keywords: String(
+          pickSubmissionField(obj, objLower, ['keywords', 'tuKhoa', 'yChinh']) || '',
+        ),
+        mediaUrl,
+        driveFileUrl,
+        localPreviewKey:
+          preserveLocalFields && obj.localPreviewKey ? String(obj.localPreviewKey) : undefined,
+        fileName,
+        mimeType,
         fileSize: Number.isFinite(parsedFileSize) && parsedFileSize > 0 ? parsedFileSize : undefined,
-        fileHash: obj.fileHash ? String(obj.fileHash) : undefined,
-        mediaHash: obj.mediaHash ? String(obj.mediaHash) : undefined,
-        imageFingerprint: obj.imageFingerprint ? String(obj.imageFingerprint) : undefined,
-        videoLink: obj.videoLink ? String(obj.videoLink) : undefined,
-        durationSec: obj.durationSec ? Number(obj.durationSec) : undefined,
-        submittedAt: String(obj.submittedAt || obj.createdAt || new Date().toISOString()),
-        syncStatus: 'synced' as const,
-      } as Submission;
+        fileHash:
+          String(pickSubmissionField(obj, objLower, ['fileHash']) || '').trim() || undefined,
+        mediaHash:
+          String(pickSubmissionField(obj, objLower, ['mediaHash']) || '').trim() || undefined,
+        imageFingerprint:
+          String(pickSubmissionField(obj, objLower, ['imageFingerprint']) || '').trim() ||
+          undefined,
+        videoLink,
+        durationSec:
+          Number.isFinite(parsedDuration) && parsedDuration > 0 ? parsedDuration : undefined,
+        submittedAt,
+        syncStatus,
+        syncError: preserveLocalFields && obj.syncError ? String(obj.syncError) : undefined,
+      };
     })
     .filter((x): x is Submission => x !== null);
 }
@@ -575,7 +748,9 @@ export function loadLocalState(): AppDataState {
       const deletedTaskIds = normalizeDeletedIds(parsed.deletedTaskIds);
       const rawTasks = Array.isArray(parsed.tasks) ? normalizeTasks(parsed.tasks) : createSampleTasks();
       const tasks = filterTasksByDeleted(rawTasks, deletedTaskIds);
-      const submissions = Array.isArray(parsed.submissions) ? parsed.submissions : [];
+      const submissions = Array.isArray(parsed.submissions)
+        ? normalizeSubmissions(parsed.submissions, true)
+        : [];
       const classLogs = Array.isArray(parsed.classLogs)
         ? normalizeClassLogs(parsed.classLogs, true)
         : [];
@@ -665,7 +840,11 @@ export function deduplicateSubmissions(list: Submission[]): Submission[] {
 
     byId.set(item.submissionId, {
       ...primary,
-      mediaUrl: primary.mediaUrl || secondary.mediaUrl,
+      studentId: primary.studentId || secondary.studentId,
+      studentCode: primary.studentCode || secondary.studentCode,
+      studentName: primary.studentName || secondary.studentName,
+      mediaUrl: primary.mediaUrl || secondary.mediaUrl || primary.driveFileUrl || secondary.driveFileUrl,
+      driveFileUrl: primary.driveFileUrl || secondary.driveFileUrl || primary.mediaUrl || secondary.mediaUrl,
       localPreviewKey: primary.localPreviewKey || secondary.localPreviewKey,
       fileName: primary.fileName || secondary.fileName,
       mimeType: primary.mimeType || secondary.mimeType,
@@ -1109,15 +1288,18 @@ export async function submitWorkWithSync(
   };
 
   // Replace previous submission of the same student for the same date+subject so 1 student has 1 latest slot per subject/day
-  const existingWithoutSameSlot = currentState.submissions.filter(
-    (s) =>
-      s.submissionId !== submission.submissionId &&
-      !(
-        s.date === submission.date &&
-        s.subject.toLowerCase() === submission.subject.toLowerCase() &&
-        s.studentId === submission.studentId
-      ),
-  );
+  const existingWithoutSameSlot = currentState.submissions.filter((s) => {
+    if (s.submissionId === submission.submissionId) return false;
+    if (s.date !== submission.date) return true;
+    if (normalizeSubjectKey(s.subject) !== normalizeSubjectKey(submission.subject)) return true;
+    const sameId =
+      Boolean(s.studentId && submission.studentId && s.studentId === submission.studentId) ||
+      Boolean(s.studentCode && submission.studentCode && s.studentCode === submission.studentCode);
+    const sameName =
+      Boolean(normalizeNameKey(s.studentName)) &&
+      normalizeNameKey(s.studentName) === normalizeNameKey(submission.studentName);
+    return !(sameId || sameName);
+  });
 
   const postPayload: Record<string, unknown> = {
     action: 'submitWork',
@@ -1126,10 +1308,12 @@ export async function submitWorkWithSync(
     date: submission.date,
     subject: submission.subject,
     studentId: submission.studentId,
+    studentCode: submission.studentCode || submission.studentId,
     studentName: submission.studentName,
     type: submission.type,
     mindmapBranches: submission.mindmapBranches,
     keywords: submission.keywords,
+    driveFileUrl: submission.driveFileUrl || submission.mediaUrl || '',
     fileSize: media?.fileSize ?? submission.fileSize ?? 0,
     fileHash: media?.fileHash ?? submission.fileHash ?? '',
     mediaHash: media?.mediaHash ?? submission.mediaHash ?? '',

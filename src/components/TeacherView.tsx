@@ -38,8 +38,12 @@ import {
 } from '../utils/lessonProgress';
 import {
   computeGlobalDuplicateAnalysis,
+  findMatchingStudent,
   formatDateVi,
   formatTimeShort,
+  normalizeNameKey,
+  normalizeSubjectKey,
+  stripVietnameseTones,
 } from '../utils/vietnamese';
 import { CompareSubmissionsModal } from './CompareSubmissionsModal';
 import { MediaPreview } from './MediaPreview';
@@ -124,9 +128,10 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
 
   const [teacherTab, setTeacherTab] = useState<TeacherTab>('roster');
   const [selectedTaskId, setSelectedTaskId] = useState<string>('');
+  const [selectedExtraSubjectKey, setSelectedExtraSubjectKey] = useState<string>('');
   const [filter, setFilter] = useState<StudentFilter>('all');
   const [searchTerm, setSearchTerm] = useState('');
-  const [selectedStudentIdForInspect, setSelectedStudentIdForInspect] = useState<string | null>(null);
+  const [selectedInspectKey, setSelectedInspectKey] = useState<string | null>(null);
   const [showSuggestedMindmap, setShowSuggestedMindmap] = useState(false);
   const [copiedNotice, setCopiedNotice] = useState<string | null>(null);
   const [comparingPair, setComparingPair] = useState<DuplicatePair | null>(null);
@@ -138,49 +143,145 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
     'all' | 'multi_subject' | 'cross_date' | 'cross_subject' | 'renamed' | 'content'
   >('all');
 
+  const daySubmissions = useMemo(
+    () => submissions.filter((s) => s.date === selectedDate),
+    [submissions, selectedDate],
+  );
+
+  const submissionDatesSummary = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const sub of submissions) {
+      if (!sub.date) continue;
+      counts.set(sub.date, (counts.get(sub.date) || 0) + 1);
+    }
+    return Array.from(counts.entries())
+      .sort((a, b) => b[0].localeCompare(a[0]))
+      .slice(0, 6)
+      .map(([date, count]) => ({ date, count }));
+  }, [submissions]);
+
+  // Map submissions per normalized subject on selectedDate, matching by studentCode OR studentName
+  // and keeping any unmatched submissions visible so zero BaiNop rows are ever hidden.
+  const submissionsBySubject = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        subjectKey: string;
+        displaySubject: string;
+        matchedByStudentId: Map<string, Submission>;
+        unmatchedSubmissions: Submission[];
+        allCount: number;
+      }
+    >();
+
+    for (const sub of daySubmissions) {
+      const subjectKey = normalizeSubjectKey(sub.subject) || 'chua_ro_mon';
+      let bucket = map.get(subjectKey);
+      if (!bucket) {
+        bucket = {
+          subjectKey,
+          displaySubject: sub.subject,
+          matchedByStudentId: new Map<string, Submission>(),
+          unmatchedSubmissions: [],
+          allCount: 0,
+        };
+        map.set(subjectKey, bucket);
+      }
+
+      const matchedStudent = findMatchingStudent(sub, students);
+      if (matchedStudent) {
+        if (!bucket.matchedByStudentId.has(matchedStudent.id)) {
+          bucket.matchedByStudentId.set(matchedStudent.id, sub);
+          bucket.allCount++;
+        }
+      } else {
+        const unmatchedKey =
+          (sub.studentCode || sub.studentId || normalizeNameKey(sub.studentName) || sub.submissionId).toLowerCase();
+        const alreadyHas = bucket.unmatchedSubmissions.some(
+          (u) =>
+            (u.studentCode || u.studentId || normalizeNameKey(u.studentName) || u.submissionId).toLowerCase() ===
+            unmatchedKey,
+        );
+        if (!alreadyHas) {
+          bucket.unmatchedSubmissions.push(sub);
+          bucket.allCount++;
+        }
+      }
+    }
+    return map;
+  }, [daySubmissions, students]);
+
+  const extraSubmissionSubjects = useMemo(() => {
+    const taskSubjectKeys = new Set(
+      dayTasks.map((t) => normalizeSubjectKey(t.subject)).filter(Boolean),
+    );
+    return Array.from(submissionsBySubject.values()).filter(
+      (b) => !taskSubjectKeys.has(b.subjectKey),
+    );
+  }, [submissionsBySubject, dayTasks]);
+
   useEffect(() => {
-    if (dayTasks.length === 0) {
-      setSelectedTaskId('');
-      setSelectedStudentIdForInspect(null);
+    if (dayTasks.length > 0) {
+      if (selectedTaskId && dayTasks.some((t) => t.taskId === selectedTaskId)) {
+        return;
+      }
+      if (
+        selectedExtraSubjectKey &&
+        extraSubmissionSubjects.some((e) => e.subjectKey === selectedExtraSubjectKey)
+      ) {
+        return;
+      }
+      setSelectedTaskId(dayTasks[0].taskId);
+      setSelectedExtraSubjectKey('');
+      setSelectedInspectKey(null);
       return;
     }
-    if (!dayTasks.some((t) => t.taskId === selectedTaskId)) {
-      setSelectedTaskId(dayTasks[0].taskId);
-      setSelectedStudentIdForInspect(null);
+
+    setSelectedTaskId('');
+    if (extraSubmissionSubjects.length > 0) {
+      if (!extraSubmissionSubjects.some((e) => e.subjectKey === selectedExtraSubjectKey)) {
+        setSelectedExtraSubjectKey(extraSubmissionSubjects[0].subjectKey);
+        setSelectedInspectKey(null);
+      }
+    } else {
+      setSelectedExtraSubjectKey('');
+      setSelectedInspectKey(null);
     }
-  }, [dayTasks, selectedTaskId]);
+  }, [dayTasks, extraSubmissionSubjects, selectedTaskId, selectedExtraSubjectKey]);
 
   const activeTask = useMemo(
     () => dayTasks.find((t) => t.taskId === selectedTaskId) || null,
     [dayTasks, selectedTaskId],
   );
 
-  // Map submissions per subject on selectedDate (submissions is sorted newest-first, so keep first seen per student)
-  const submissionsBySubject = useMemo(() => {
-    const map = new Map<string, Map<string, Submission>>();
-    for (const sub of submissions) {
-      if (sub.date !== selectedDate) continue;
-      const key = sub.subject.toLowerCase();
-      let subMap = map.get(key);
-      if (!subMap) {
-        subMap = new Map();
-        map.set(key, subMap);
-      }
-      if (!subMap.has(sub.studentId)) {
-        subMap.set(sub.studentId, sub);
-      }
+  const activeExtraBucket = useMemo(
+    () =>
+      !activeTask && selectedExtraSubjectKey
+        ? extraSubmissionSubjects.find((e) => e.subjectKey === selectedExtraSubjectKey) || null
+        : null,
+    [activeTask, selectedExtraSubjectKey, extraSubmissionSubjects],
+  );
+
+  const activeSubjectLabel = activeTask?.subject || activeExtraBucket?.displaySubject || '';
+
+  const activeSubjectBucket = useMemo(() => {
+    if (activeTask) {
+      return submissionsBySubject.get(normalizeSubjectKey(activeTask.subject)) || null;
     }
-    return map;
-  }, [submissions, selectedDate]);
+    if (activeExtraBucket) {
+      return activeExtraBucket;
+    }
+    return null;
+  }, [activeTask, activeExtraBucket, submissionsBySubject]);
 
-  const activeSubjectSubMap = useMemo(() => {
-    if (!activeTask) return new Map<string, Submission>();
-    return submissionsBySubject.get(activeTask.subject.toLowerCase()) || new Map<string, Submission>();
-  }, [activeTask, submissionsBySubject]);
+  const activeSubjectSubMap = useMemo(
+    () => activeSubjectBucket?.matchedByStudentId || new Map<string, Submission>(),
+    [activeSubjectBucket],
+  );
 
-  const activeSubjectSubList = useMemo(
-    () => Array.from(activeSubjectSubMap.values()),
-    [activeSubjectSubMap],
+  const activeUnmatchedSubs = useMemo(
+    () => activeSubjectBucket?.unmatchedSubmissions || [],
+    [activeSubjectBucket],
   );
 
   const { similarityMap, duplicatePairs, multiSubjectReuseGroups } = useMemo<{
@@ -272,11 +373,15 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
       const sub = activeSubjectSubMap.get(st.id);
       if (sub && (similarityMap[sub.submissionId]?.length || 0) > 0) c++;
     }
+    for (const u of activeUnmatchedSubs) {
+      if ((similarityMap[u.submissionId]?.length || 0) > 0) c++;
+    }
     return c;
-  }, [students, activeSubjectSubMap, similarityMap]);
+  }, [students, activeSubjectSubMap, activeUnmatchedSubs, similarityMap]);
 
   const filteredStudents = useMemo(() => {
     const q = searchTerm.trim().toLowerCase();
+    const qAscii = stripVietnameseTones(q);
     return students.filter((st) => {
       const sub = activeSubjectSubMap.get(st.id);
       if (filter === 'missing' && sub) return false;
@@ -288,6 +393,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
         const numStr = String(st.stt).padStart(2, '0');
         return (
           st.name.toLowerCase().includes(q) ||
+          stripVietnameseTones(st.name).includes(qAscii) ||
           numStr.includes(q) ||
           st.id.toLowerCase().includes(q) ||
           (st.studentCode || '').toLowerCase().includes(q) ||
@@ -298,13 +404,40 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
     });
   }, [students, activeSubjectSubMap, filter, searchTerm, similarityMap]);
 
-  const inspectedStudent = useMemo(
-    () => students.find((s) => s.id === selectedStudentIdForInspect) || null,
-    [students, selectedStudentIdForInspect],
-  );
+  const filteredUnmatchedSubs = useMemo(() => {
+    if (filter === 'missing') return [];
+    const q = searchTerm.trim().toLowerCase();
+    const qAscii = stripVietnameseTones(q);
+    return activeUnmatchedSubs.filter((sub) => {
+      if (filter === 'similarity' && (similarityMap[sub.submissionId]?.length || 0) === 0) {
+        return false;
+      }
+      if (q) {
+        return (
+          sub.studentName.toLowerCase().includes(q) ||
+          stripVietnameseTones(sub.studentName).includes(qAscii) ||
+          (sub.studentCode || '').toLowerCase().includes(q) ||
+          (sub.studentId || '').toLowerCase().includes(q)
+        );
+      }
+      return true;
+    });
+  }, [activeUnmatchedSubs, filter, searchTerm, similarityMap]);
+
+  const inspectedStudent = useMemo(() => {
+    if (!selectedInspectKey || selectedInspectKey.startsWith('sub:')) return null;
+    return students.find((s) => s.id === selectedInspectKey) || null;
+  }, [students, selectedInspectKey]);
+
+  const inspectedUnmatchedSub = useMemo(() => {
+    if (!selectedInspectKey || !selectedInspectKey.startsWith('sub:')) return null;
+    const subId = selectedInspectKey.slice(4);
+    return activeUnmatchedSubs.find((u) => u.submissionId === subId) || null;
+  }, [activeUnmatchedSubs, selectedInspectKey]);
+
   const inspectedSubmission = inspectedStudent
     ? activeSubjectSubMap.get(inspectedStudent.id) || null
-    : null;
+    : inspectedUnmatchedSub;
   const inspectedMatches = inspectedSubmission
     ? similarityMap[inspectedSubmission.submissionId] || []
     : [];
@@ -444,6 +577,47 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
               Khóa / Thoát chế độ giáo viên
             </button>
           </div>
+        </div>
+
+        {/* System-wide BaiNop data summary & quick date jump */}
+        <div className="mt-3.5 flex flex-wrap items-center justify-between gap-2.5 border-t border-slate-100 pt-3 text-xs">
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-slate-600 tabular-nums">
+            <span>
+              Tổng số bài nộp nhận từ hệ thống:{' '}
+              <strong className="text-slate-900">{submissions.length} bài</strong>
+            </span>
+            <span aria-hidden="true" className="text-slate-300">
+              |
+            </span>
+            <span>
+              Ngày {formatDateVi(selectedDate)}:{' '}
+              <strong className="text-blue-700">{daySubmissions.length} bài</strong>
+            </span>
+          </div>
+
+          {submissionDatesSummary.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[11px] font-medium text-slate-500">Ngày có bài nộp:</span>
+              {submissionDatesSummary.map((item) => {
+                const isCurrent = item.date === selectedDate;
+                const shortDate = `${item.date.slice(8, 10)}/${item.date.slice(5, 7)}/${item.date.slice(0, 4)}`;
+                return (
+                  <button
+                    key={item.date}
+                    type="button"
+                    onClick={() => onSelectDate(item.date)}
+                    className={`rounded-lg border px-2 py-1 text-[11px] font-semibold tabular-nums transition-colors ${
+                      isCurrent
+                        ? 'border-blue-600 bg-blue-50 text-blue-800'
+                        : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    {shortDate} ({item.count})
+                  </button>
+                );
+              })}
+            </div>
+          )}
         </div>
       </section>
 
@@ -679,13 +853,15 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
             </div>
           </div>
         </section>
-      ) : dayTasks.length === 0 ? (
+      ) : dayTasks.length === 0 && extraSubmissionSubjects.length === 0 ? (
         <div className="rounded-2xl border border-dashed border-slate-300 bg-white px-6 py-12 text-center">
           <h3 className="text-base font-bold text-slate-900">
             Chưa có môn học nào được giao cho ngày {formatDateVi(selectedDate)}
           </h3>
           <p className="mt-1 text-sm text-slate-500">
-            Thầy/cô có thể thêm số lượng môn tùy ý cho ngày này hoặc sao chép nhanh từ ngày trước đó.
+            {submissions.length > 0
+              ? `Hệ thống đang lưu ${submissions.length} bài nộp từ các ngày khác — thầy/cô có thể bấm nhanh vào các ngày ở thanh phía trên để xem, hoặc thêm nhiệm vụ cho ngày này.`
+              : 'Thầy/cô có thể thêm số lượng môn tùy ý cho ngày này hoặc sao chép nhanh từ ngày trước đó.'}
           </p>
           <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
             <button
@@ -710,10 +886,9 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
         <>
           <section className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
             {dayTasks.map((task) => {
-              const subMap = submissionsBySubject.get(task.subject.toLowerCase());
-              const done = subMap
-                ? students.filter((st) => subMap.has(st.id)).length
-                : 0;
+              const bucket = submissionsBySubject.get(normalizeSubjectKey(task.subject));
+              const done = bucket ? bucket.matchedByStudentId.size : 0;
+              const extraCount = bucket ? bucket.unmatchedSubmissions.length : 0;
               const missing = Math.max(0, classSize - done);
               const active = task.taskId === activeTask?.taskId;
               const isConfirmingDelete = confirmDeleteTaskId === task.taskId;
@@ -724,7 +899,8 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                   key={task.taskId}
                   onClick={() => {
                     setSelectedTaskId(task.taskId);
-                    setSelectedStudentIdForInspect(null);
+                    setSelectedExtraSubjectKey('');
+                    setSelectedInspectKey(null);
                   }}
                   role="button"
                   tabIndex={0}
@@ -732,7 +908,8 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                     if (e.key === 'Enter' || e.key === ' ') {
                       e.preventDefault();
                       setSelectedTaskId(task.taskId);
-                      setSelectedStudentIdForInspect(null);
+                      setSelectedExtraSubjectKey('');
+                      setSelectedInspectKey(null);
                     }
                   }}
                   className={`cursor-pointer rounded-2xl border p-4 transition-colors ${
@@ -804,7 +981,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
 
                   <div className="mt-3 flex items-center justify-between text-xs tabular-nums">
                     <span className="font-semibold text-emerald-700">
-                      {done} / {classSize} đã nộp
+                      {done} / {classSize} đã nộp{extraCount > 0 ? ` (+${extraCount})` : ''}
                     </span>
                     <span className="font-medium text-amber-700">
                       {missing} / {classSize} chưa nộp
@@ -819,26 +996,95 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                 </div>
               );
             })}
+
+            {extraSubmissionSubjects.map((bucket) => {
+              const done = bucket.matchedByStudentId.size;
+              const extraCount = bucket.unmatchedSubmissions.length;
+              const totalSub = done + extraCount;
+              const active = !activeTask && selectedExtraSubjectKey === bucket.subjectKey;
+              return (
+                <div
+                  key={`extra_${bucket.subjectKey}`}
+                  onClick={() => {
+                    setSelectedTaskId('');
+                    setSelectedExtraSubjectKey(bucket.subjectKey);
+                    setSelectedInspectKey(null);
+                  }}
+                  role="button"
+                  tabIndex={0}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      setSelectedTaskId('');
+                      setSelectedExtraSubjectKey(bucket.subjectKey);
+                      setSelectedInspectKey(null);
+                    }
+                  }}
+                  className={`cursor-pointer rounded-2xl border p-4 transition-colors ${
+                    active
+                      ? 'border-teal-600 bg-teal-50/50 ring-1 ring-teal-600'
+                      : 'border-dashed border-teal-300 bg-white hover:border-teal-400'
+                  }`}
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="text-xs font-bold text-teal-700">{bucket.displaySubject}</p>
+                      <h3 className="mt-0.5 truncate text-sm font-bold text-slate-900">
+                        Bài nộp từ trang tính BaiNop
+                      </h3>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onOpenAddTask(bucket.displaySubject);
+                      }}
+                      className="shrink-0 rounded-lg border border-teal-200 bg-white px-2 py-1 text-[11px] font-semibold text-teal-700 hover:bg-teal-50"
+                    >
+                      + Giao bài
+                    </button>
+                  </div>
+
+                  <div className="mt-3 flex items-center justify-between text-xs tabular-nums">
+                    <span className="font-semibold text-emerald-700">
+                      {totalSub} bài đã nhận
+                    </span>
+                    <span className="font-medium text-slate-500">
+                      {done}/{classSize} khớp HS
+                    </span>
+                  </div>
+                  <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-200">
+                    <div
+                      className="h-full rounded-full bg-teal-600 transition-all"
+                      style={{ width: `${classSize > 0 ? Math.min(100, Math.round((done / classSize) * 100)) : 0}%` }}
+                    />
+                  </div>
+                </div>
+              );
+            })}
           </section>
 
           {/* Active Subject Details + Student Roster & Inspector */}
-          {activeTask && (
+          {(activeTask || activeExtraBucket) && (
             <section className="space-y-4">
               {/* Subject Header & Quick Actions */}
               <div className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-5">
                 <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
                   <div className="space-y-1">
                     <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-slate-500">
-                      <span className="font-bold text-blue-700">{activeTask.subject}</span>
+                      <span className="font-bold text-blue-700">{activeSubjectLabel}</span>
                       <span aria-hidden="true">·</span>
                       <span className="tabular-nums font-semibold text-emerald-700">
                         {submittedCount} / {classSize} học sinh đã nộp
+                        {activeUnmatchedSubs.length > 0
+                          ? ` (+${activeUnmatchedSubs.length} bài chưa khớp tên DS)`
+                          : ''}
                       </span>
                       <span aria-hidden="true">·</span>
                       <span className="tabular-nums font-semibold text-amber-700">
                         {missingCount} / {classSize} chưa nộp
                       </span>
-                      {activeTask.deadline && (
+                      {activeTask?.deadline && (
                         <>
                           <span aria-hidden="true">·</span>
                           <span className="inline-flex items-center gap-1 tabular-nums">
@@ -848,15 +1094,17 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                       )}
                     </div>
                     <h3 className="text-base sm:text-lg font-bold text-slate-900">
-                      {activeTask.lessonTitle}
+                      {activeTask
+                        ? activeTask.lessonTitle
+                        : `Các bài đã nộp môn ${activeSubjectLabel} (chưa tạo thẻ nhiệm vụ ngày này)`}
                     </h3>
-                    {activeTask.focusContent && (
+                    {activeTask?.focusContent && (
                       <p className="text-sm text-slate-600">{activeTask.focusContent}</p>
                     )}
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2 shrink-0">
-                    {activeTask.suggestedMindmap.length > 0 && (
+                    {activeTask && activeTask.suggestedMindmap.length > 0 && (
                       <button
                         type="button"
                         onClick={() => setShowSuggestedMindmap(!showSuggestedMindmap)}
@@ -866,18 +1114,29 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                         {showSuggestedMindmap ? 'Ẩn sơ đồ gợi ý' : 'Xem sơ đồ gợi ý'}
                       </button>
                     )}
-                    <button
-                      type="button"
-                      onClick={handleCopyReminder}
-                      className="inline-flex items-center gap-1.5 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-xs font-semibold text-amber-900 hover:bg-amber-100 whitespace-nowrap"
-                    >
-                      <ClipboardCopy className="h-3.5 w-3.5" />
-                      Nhắc {missingCount} HS chưa nộp
-                    </button>
+                    {activeTask ? (
+                      <button
+                        type="button"
+                        onClick={handleCopyReminder}
+                        className="inline-flex items-center gap-1.5 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-xs font-semibold text-amber-900 hover:bg-amber-100 whitespace-nowrap"
+                      >
+                        <ClipboardCopy className="h-3.5 w-3.5" />
+                        Nhắc {missingCount} HS chưa nộp
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => onOpenAddTask(activeSubjectLabel)}
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-blue-700 px-3 py-2 text-xs font-semibold text-white hover:bg-blue-800 whitespace-nowrap"
+                      >
+                        <BookPlus className="h-3.5 w-3.5" />
+                        + Tạo nhiệm vụ môn {activeSubjectLabel}
+                      </button>
+                    )}
                   </div>
                 </div>
 
-                {showSuggestedMindmap && (
+                {activeTask && showSuggestedMindmap && (
                   <div className="mt-4 border-t border-slate-200 pt-4">
                     <MindmapViewer
                       centerTitle={`${activeTask.subject}: ${activeTask.lessonTitle}`}
@@ -1193,103 +1452,154 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                   </div>
 
                   <div className="max-h-[560px] divide-y divide-slate-100 overflow-y-auto">
-                    {filteredStudents.length === 0 ? (
+                    {filteredStudents.length === 0 && filteredUnmatchedSubs.length === 0 ? (
                       <div className="p-8 text-center text-sm text-slate-500">
                         Không có học sinh nào khớp với bộ lọc hiện tại.
                       </div>
                     ) : (
-                      filteredStudents.map((st) => {
-                        const sub = activeSubjectSubMap.get(st.id);
-                        const matches = sub ? similarityMap[sub.submissionId] || [] : [];
-                        const topMatch = matches[0];
-                        const isSelected = selectedStudentIdForInspect === st.id;
+                      <>
+                        {filteredStudents.map((st) => {
+                          const sub = activeSubjectSubMap.get(st.id);
+                          const matches = sub ? similarityMap[sub.submissionId] || [] : [];
+                          const topMatch = matches[0];
+                          const isSelected = selectedInspectKey === st.id;
 
-                        return (
-                          <button
-                            key={st.id}
-                            type="button"
-                            onClick={() => setSelectedStudentIdForInspect(st.id)}
-                            className={`flex w-full items-center justify-between gap-3 px-4 py-3 text-left transition-colors ${
-                              isSelected ? 'bg-blue-50/80' : 'hover:bg-slate-50'
-                            }`}
-                          >
-                            <div className="min-w-0 flex-1">
-                              <div className="flex items-center gap-2.5">
-                                <span className="w-6 shrink-0 font-mono text-xs font-semibold text-slate-400 tabular-nums">
-                                  {String(st.stt).padStart(2, '0')}
-                                </span>
-                                <span className="truncate text-sm font-semibold text-slate-900">
-                                  {st.name}
-                                </span>
-                                {st.groupName && (
-                                  <span className="shrink-0 text-[11px] font-medium text-slate-500">
-                                    · {st.groupName}
+                          return (
+                            <button
+                              key={st.id}
+                              type="button"
+                              onClick={() => setSelectedInspectKey(st.id)}
+                              className={`flex w-full items-center justify-between gap-3 px-4 py-3 text-left transition-colors ${
+                                isSelected ? 'bg-blue-50/80' : 'hover:bg-slate-50'
+                              }`}
+                            >
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-2.5">
+                                  <span className="w-6 shrink-0 font-mono text-xs font-semibold text-slate-400 tabular-nums">
+                                    {String(st.stt).padStart(2, '0')}
                                   </span>
+                                  <span className="truncate text-sm font-semibold text-slate-900">
+                                    {st.name}
+                                  </span>
+                                  {st.groupName && (
+                                    <span className="shrink-0 text-[11px] font-medium text-slate-500">
+                                      · {st.groupName}
+                                    </span>
+                                  )}
+                                </div>
+
+                                {topMatch && (
+                                  <div
+                                    className={`mt-1 flex items-center gap-1.5 pl-8 text-xs font-medium ${
+                                      topMatch.level === 'high' ? 'text-rose-700' : 'text-amber-800'
+                                    }`}
+                                  >
+                                    <AlertTriangle
+                                      className={`h-3.5 w-3.5 shrink-0 ${
+                                        topMatch.level === 'high' ? 'text-rose-600' : 'text-amber-600'
+                                      }`}
+                                    />
+                                    <span className="truncate">
+                                      {topMatch.reasonLabel} ({topMatch.score}%){' '}
+                                      {topMatch.otherStudentId === st.id
+                                        ? `ở môn ${topMatch.otherSubject}`
+                                        : `với ${topMatch.otherStudentName}${
+                                            topMatch.otherDate !== selectedDate
+                                              ? ` · ${formatDateVi(topMatch.otherDate)}`
+                                              : normalizeSubjectKey(topMatch.otherSubject) !==
+                                                  normalizeSubjectKey(activeSubjectLabel)
+                                                ? ` · ${topMatch.otherSubject}`
+                                                : ''
+                                          }`}
+                                    </span>
+                                  </div>
                                 )}
                               </div>
 
-                              {topMatch && (
-                                <div
-                                  className={`mt-1 flex items-center gap-1.5 pl-8 text-xs font-medium ${
-                                    topMatch.level === 'high' ? 'text-rose-700' : 'text-amber-800'
+                              <div className="shrink-0 text-right">
+                                {sub ? (
+                                  <div className="space-y-0.5">
+                                    {renderTypeLabel(sub.type)}
+                                    <p className="font-mono text-[11px] text-slate-500 tabular-nums">
+                                      {formatTimeShort(sub.submittedAt)}
+                                      {sub.syncStatus === 'pending' ? ' · Chờ' : ''}
+                                    </p>
+                                  </div>
+                                ) : (
+                                  <span className="text-xs font-semibold text-amber-700">Chưa nộp</span>
+                                )}
+                              </div>
+                            </button>
+                          );
+                        })}
+
+                        {filteredUnmatchedSubs.length > 0 && (
+                          <div className="bg-teal-50/50">
+                            <div className="border-y border-teal-100 px-4 py-2 text-xs font-bold text-teal-800">
+                              Bài nộp từ Google Sheets chưa khớp tên trong DS {classSize} HS ({filteredUnmatchedSubs.length})
+                            </div>
+                            {filteredUnmatchedSubs.map((sub) => {
+                              const inspectKey = `sub:${sub.submissionId}`;
+                              const isSelected = selectedInspectKey === inspectKey;
+                              const matches = similarityMap[sub.submissionId] || [];
+                              const topMatch = matches[0];
+                              return (
+                                <button
+                                  key={sub.submissionId}
+                                  type="button"
+                                  onClick={() => setSelectedInspectKey(inspectKey)}
+                                  className={`flex w-full items-center justify-between gap-3 px-4 py-3 text-left transition-colors ${
+                                    isSelected ? 'bg-blue-50/80' : 'hover:bg-teal-50/70'
                                   }`}
                                 >
-                                  <AlertTriangle
-                                    className={`h-3.5 w-3.5 shrink-0 ${
-                                      topMatch.level === 'high' ? 'text-rose-600' : 'text-amber-600'
-                                    }`}
-                                  />
-                                  <span className="truncate">
-                                    {topMatch.reasonLabel} ({topMatch.score}%){' '}
-                                    {topMatch.otherStudentId === st.id
-                                      ? `ở môn ${topMatch.otherSubject}`
-                                      : `với ${topMatch.otherStudentName}${
-                                          topMatch.otherDate !== selectedDate
-                                            ? ` · ${formatDateVi(topMatch.otherDate)}`
-                                            : topMatch.otherSubject.toLowerCase() !==
-                                                activeTask.subject.toLowerCase()
-                                              ? ` · ${topMatch.otherSubject}`
-                                              : ''
-                                        }`}
-                                  </span>
-                                </div>
-                              )}
-                            </div>
-
-                            <div className="shrink-0 text-right">
-                              {sub ? (
-                                <div className="space-y-0.5">
-                                  {renderTypeLabel(sub.type)}
-                                  <p className="font-mono text-[11px] text-slate-500 tabular-nums">
-                                    {formatTimeShort(sub.submittedAt)}
-                                    {sub.syncStatus === 'pending' ? ' · Chờ' : ''}
-                                  </p>
-                                </div>
-                              ) : (
-                                <span className="text-xs font-semibold text-amber-700">Chưa nộp</span>
-                              )}
-                            </div>
-                          </button>
-                        );
-                      })
+                                  <div className="min-w-0 flex-1">
+                                    <div className="flex items-center gap-2">
+                                      <span className="rounded bg-teal-100 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-teal-800">
+                                        {sub.studentCode || sub.studentId || 'Sheet'}
+                                      </span>
+                                      <span className="truncate text-sm font-semibold text-slate-900">
+                                        {sub.studentName}
+                                      </span>
+                                    </div>
+                                    {topMatch && (
+                                      <div className="mt-1 flex items-center gap-1.5 text-xs font-medium text-rose-700">
+                                        <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-rose-600" />
+                                        <span className="truncate">
+                                          {topMatch.reasonLabel} ({topMatch.score}%) với {topMatch.otherStudentName}
+                                        </span>
+                                      </div>
+                                    )}
+                                  </div>
+                                  <div className="shrink-0 text-right">
+                                    {renderTypeLabel(sub.type)}
+                                    <p className="font-mono text-[11px] text-slate-500 tabular-nums">
+                                      {formatTimeShort(sub.submittedAt)}
+                                    </p>
+                                  </div>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </>
                     )}
                   </div>
                 </div>
 
                 {/* Right: Submission Detail Inspector */}
                 <div className="lg:col-span-5 rounded-2xl border border-slate-200 bg-white p-4 sm:p-5">
-                  {!inspectedStudent ? (
+                  {!inspectedStudent && !inspectedUnmatchedSub ? (
                     <div className="py-12 text-center text-sm text-slate-500">
-                      Chọn một học sinh trong danh sách 44 em để xem chi tiết bài nộp, ảnh, âm thanh, video và đối chiếu trùng ý.
+                      Chọn một học sinh trong danh sách để xem chi tiết bài nộp, ảnh, âm thanh, video và đối chiếu trùng ý.
                     </div>
                   ) : !inspectedSubmission ? (
                     <div className="space-y-3 py-6 text-center">
                       <p className="font-mono text-xs font-semibold text-slate-400">
-                        STT {String(inspectedStudent.stt).padStart(2, '0')} · {inspectedStudent.id}
+                        STT {String(inspectedStudent!.stt).padStart(2, '0')} · {inspectedStudent!.id}
                       </p>
-                      <h4 className="text-base font-bold text-slate-900">{inspectedStudent.name}</h4>
+                      <h4 className="text-base font-bold text-slate-900">{inspectedStudent!.name}</h4>
                       <p className="text-sm text-amber-700 font-medium">
-                        Chưa nộp bài môn {activeTask.subject} cho ngày {formatDateVi(selectedDate)}.
+                        Chưa nộp bài môn {activeSubjectLabel} cho ngày {formatDateVi(selectedDate)}.
                       </p>
                     </div>
                   ) : (
@@ -1297,11 +1607,13 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                       <div className="flex items-start justify-between gap-2 border-b border-slate-100 pb-3">
                         <div>
                           <p className="text-xs text-slate-500 tabular-nums">
-                            STT {String(inspectedStudent.stt).padStart(2, '0')} · Nộp lúc{' '}
-                            {formatTimeShort(inspectedSubmission.submittedAt)}
+                            {inspectedStudent
+                              ? `STT ${String(inspectedStudent.stt).padStart(2, '0')}`
+                              : inspectedSubmission.studentCode || inspectedSubmission.studentId || 'Từ Google Sheets'}{' '}
+                            · Nộp lúc {formatTimeShort(inspectedSubmission.submittedAt)}
                           </p>
                           <h4 className="text-base font-bold text-slate-900">
-                            {inspectedStudent.name}
+                            {inspectedStudent?.name || inspectedSubmission.studentName}
                           </h4>
                           <div className="mt-1 flex flex-wrap items-center gap-2 text-xs">
                             {renderTypeLabel(inspectedSubmission.type)}
@@ -1324,7 +1636,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                         </div>
                         <button
                           type="button"
-                          onClick={() => setSelectedStudentIdForInspect(null)}
+                          onClick={() => setSelectedInspectKey(null)}
                           className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 lg:hidden"
                         >
                           <X className="h-4 w-4" />
@@ -1345,7 +1657,6 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                               const reuseGroup = multiSubjectReuseGroups.find(
                                 (g) =>
                                   g.date === inspectedSubmission.date &&
-                                  g.studentId === inspectedSubmission.studentId &&
                                   g.submissions.some(
                                     (s) => s.submissionId === inspectedSubmission.submissionId,
                                   ),
@@ -1377,7 +1688,8 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                               );
                               const isDifferentDate = m.otherDate !== inspectedSubmission.date;
                               const isDifferentSubject =
-                                m.otherSubject.toLowerCase() !== inspectedSubmission.subject.toLowerCase();
+                                normalizeSubjectKey(m.otherSubject) !==
+                                normalizeSubjectKey(inspectedSubmission.subject);
                               return (
                                 <li
                                   key={m.otherSubmissionId}
@@ -1446,7 +1758,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                             Chi tiết sơ đồ nhánh đã nộp:
                           </p>
                           <MindmapViewer
-                            centerTitle={`${activeTask.subject} — ${inspectedStudent.name}`}
+                            centerTitle={`${activeSubjectLabel} — ${inspectedStudent?.name || inspectedSubmission.studentName}`}
                             branches={inspectedSubmission.mindmapBranches}
                             highlightKeywords={inspectedMatches[0]?.sharedKeywords || []}
                             compact
@@ -1471,7 +1783,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
               ? tasks.find(
                   (t) =>
                     t.date === comparingPair.date &&
-                    t.subject.toLowerCase() === comparingPair.subject.toLowerCase(),
+                    normalizeSubjectKey(t.subject) === normalizeSubjectKey(comparingPair.subject),
                 )?.lessonTitle
               : undefined
           }

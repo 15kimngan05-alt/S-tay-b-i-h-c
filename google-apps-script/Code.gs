@@ -2,7 +2,7 @@
  * Google Apps Script Backend chuẩn cho ứng dụng "Sổ Tay Ôn Bài" (Lớp 44 học sinh)
  * - Hỗ trợ GET: action=getAll, action=getByDate&date=...&subject=...
  * - Hỗ trợ POST: action=saveStudents, saveTask, deleteTask, submitWork, saveClassLog, deleteClassLog
- * - Lưu trữ bền vững lên Google Sheets (DanhSach44HS, NhiemVu, Submissions, NhatKyLop, Settings)
+ * - Lưu trữ bền vững lên Google Sheets (DanhSach44HS, NhiemVu, BaiNop, NhatKyLop, Settings)
  * - Lưu tệp đa phương tiện (hình ảnh, âm thanh, video) lên Google Drive phân thư mục theo Ngày / Môn
  * - Khử trùng lặp theo submissionId (upsert) & ép định dạng chuỗi cho cột ngày để tránh lệch múi giờ.
  */
@@ -10,7 +10,7 @@
 var DRIVE_ROOT_FOLDER_NAME = 'SoTayOnBai_Lop44';
 var SHEET_STUDENTS = 'DanhSach44HS';
 var SHEET_TASKS = 'NhiemVu';
-var SHEET_SUBMISSIONS = 'Submissions';
+var SHEET_SUBMISSIONS = 'BaiNop';
 var SHEET_CLASS_LOGS = 'NhatKyLop';
 var SHEET_SETTINGS = 'Settings';
 
@@ -21,7 +21,7 @@ function doGet(e) {
 
     if (action === 'getByDate') {
       var date = normalizeDateStr_(params.date || '');
-      var subject = String(params.subject || '').trim().toLowerCase();
+      var subject = normalizeSubjectKey_(params.subject || '');
       var allTasks = readTasks_();
       var allSubs = readSubmissions_();
       var allLogs = readClassLogs_();
@@ -29,17 +29,17 @@ function doGet(e) {
 
       var filteredTasks = allTasks.filter(function (t) {
         if (date && t.date !== date) return false;
-        if (subject && String(t.subject || '').toLowerCase() !== subject) return false;
+        if (subject && normalizeSubjectKey_(t.subject) !== subject) return false;
         return true;
       });
       var filteredSubs = allSubs.filter(function (s) {
         if (date && s.date !== date) return false;
-        if (subject && String(s.subject || '').toLowerCase() !== subject) return false;
+        if (subject && normalizeSubjectKey_(s.subject) !== subject) return false;
         return true;
       });
       var filteredLogs = allLogs.filter(function (l) {
         if (date && l.date !== date) return false;
-        if (subject && String(l.subject || '').toLowerCase() !== subject) return false;
+        if (subject && normalizeSubjectKey_(l.subject) !== subject) return false;
         return true;
       });
 
@@ -171,15 +171,51 @@ function getOrCreateSheet_(name, headers) {
   return sheet;
 }
 
+function pad2_(n) {
+  return ('0' + Number(n)).slice(-2);
+}
+
+function normalizeSubjectKey_(val) {
+  var s = String(val || '').trim().toLowerCase();
+  if (!s) return '';
+  return s
+    .replace(/vật\s*lý/g, 'vật lí')
+    .replace(/địa\s*lý/g, 'địa lí')
+    .replace(/\s+/g, ' ');
+}
+
 function normalizeDateStr_(val) {
   if (!val) return '';
   if (Object.prototype.toString.call(val) === '[object Date]') {
+    if (isNaN(val.getTime())) return '';
     return Utilities.formatDate(val, Session.getScriptTimeZone(), 'yyyy-MM-dd');
   }
   var s = String(val).trim();
-  if (/^\d{4}-\d{2}-\d{2}/.test(s) && s.indexOf('T') === -1) {
-    return s.slice(0, 10);
+  if (!s) return '';
+
+  // Leading apostrophe from Sheets text prefix
+  if (s.charAt(0) === "'") {
+    s = s.slice(1).trim();
   }
+
+  // YYYY-MM-DD or YYYY/MM/DD (without T timezone offset)
+  var ymdMatch = s.match(/^(\d{4})[\/\-](\d{1,2})[\/\-](\d{1,2})(?:\s.*)?$/);
+  if (ymdMatch && s.indexOf('T') === -1) {
+    return ymdMatch[1] + '-' + pad2_(ymdMatch[2]) + '-' + pad2_(ymdMatch[3]);
+  }
+
+  // Vietnamese DD/MM/YYYY or DD-MM-YYYY
+  var dmyMatch = s.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})(?:\s.*)?$/);
+  if (dmyMatch) {
+    var first = Number(dmyMatch[1]);
+    var second = Number(dmyMatch[2]);
+    var year = dmyMatch[3];
+    // Treat as DD/MM/YYYY unless month > 12 (swap fallback)
+    var day = second > 12 ? second : first;
+    var month = second > 12 ? first : second;
+    return year + '-' + pad2_(month) + '-' + pad2_(day);
+  }
+
   var parsed = new Date(s);
   if (!isNaN(parsed.getTime())) {
     return Utilities.formatDate(parsed, Session.getScriptTimeZone(), 'yyyy-MM-dd');
@@ -551,41 +587,88 @@ function saveMediaToDrive_(dateStr, subject, studentId, fileName, mimeType, file
   return 'https://drive.google.com/file/d/' + file.getId() + '/view';
 }
 
-function saveSubmission_(body) {
-  var headers = [
-    'submissionId', 'taskId', 'date', 'subject', 'studentId', 'studentName',
+function getSubmissionHeaders_() {
+  return [
+    'submissionId', 'taskId', 'date', 'subject', 'studentId', 'studentCode', 'studentName',
     'type', 'mindmapBranches', 'keywords', 'mediaUrl', 'fileName', 'mimeType',
     'fileSize', 'fileHash', 'mediaHash', 'imageFingerprint', 'videoLink', 'durationSec', 'submittedAt',
   ];
-  var sheet = getOrCreateSheet_(SHEET_SUBMISSIONS, headers);
-  var colHeaders = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0];
+}
 
-  var submissionId = String(body.submissionId || ('sub_' + Date.now()));
+function inferSubmissionType_(rawType, mimeType, fileName, mediaUrl, videoLink, mindmapRaw) {
+  var t = String(rawType || '').trim().toLowerCase();
+  var mime = String(mimeType || '').trim().toLowerCase();
+  var fname = String(fileName || '').trim().toLowerCase();
+  var url = String(mediaUrl || '').trim();
+  var vlink = String(videoLink || '').trim();
+  var mm = String(mindmapRaw || '').trim();
+  var hasMindmap = Boolean(mm && mm !== '[]' && mm !== 'null' && mm !== '{}');
+
+  if (t === 'image' || t === 'audio' || t === 'video') {
+    return t;
+  }
+  if (t === 'mindmap' && (hasMindmap || (!url && !vlink))) {
+    return 'mindmap';
+  }
+
+  if (mime.indexOf('image/') === 0 || /\.(jpg|jpeg|png|webp|gif|bmp|heic|heif)$/i.test(fname)) {
+    return 'image';
+  }
+  if (mime.indexOf('audio/') === 0 || /\.(mp3|m4a|wav|ogg|aac|flac)$/i.test(fname)) {
+    return 'audio';
+  }
+  if (mime.indexOf('video/') === 0 || /\.(mp4|mov|avi|mkv|m4v|3gp)$/i.test(fname) || vlink) {
+    return 'video';
+  }
+  if (mime.indexOf('webm') !== -1 || /\.webm$/i.test(fname)) {
+    return 'audio';
+  }
+  if (url && !hasMindmap) {
+    return 'image';
+  }
+  return 'mindmap';
+}
+
+function saveSubmission_(body) {
+  var headers = getSubmissionHeaders_();
+  var sheet = getOrCreateSheet_(SHEET_SUBMISSIONS, headers);
+  var colHeaders = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0].map(function (h) {
+    return String(h).trim();
+  });
+
+  var submissionId = String(body.submissionId || ('sub_' + Date.now())).trim();
   var dateNormalized = normalizeDateStr_(body.date);
-  var mediaUrl = String(body.mediaUrl || body.videoLink || '');
+  var mediaUrl = String(body.mediaUrl || body.driveFileUrl || body.videoLink || '').trim();
+  var studentCode = String(body.studentCode || body.studentId || '').trim();
+  var studentId = String(body.studentId || studentCode || '').trim();
 
   if (body.fileBase64) {
     mediaUrl = saveMediaToDrive_(
       dateNormalized,
       String(body.subject || ''),
-      String(body.studentId || ''),
+      studentId || String(body.studentName || ''),
       String(body.fileName || ''),
       String(body.mimeType || ''),
       String(body.fileBase64)
     );
   }
 
+  var mindmapStr = JSON.stringify(body.mindmapBranches || []);
+
   var recordMap = {
     submissionId: submissionId,
     taskId: String(body.taskId || ''),
     date: "'" + dateNormalized,
-    subject: String(body.subject || ''),
-    studentId: String(body.studentId || ''),
-    studentName: String(body.studentName || ''),
+    subject: String(body.subject || '').trim(),
+    studentId: studentId,
+    studentCode: studentCode,
+    studentName: String(body.studentName || '').trim(),
     type: String(body.type || 'mindmap'),
-    mindmapBranches: JSON.stringify(body.mindmapBranches || []),
+    mindmapBranches: mindmapStr,
+    mindmapJson: mindmapStr,
     keywords: String(body.keywords || ''),
     mediaUrl: mediaUrl,
+    driveFileUrl: mediaUrl,
     fileName: String(body.fileName || ''),
     mimeType: String(body.mimeType || ''),
     fileSize: Number(body.fileSize || 0),
@@ -603,10 +686,12 @@ function saveSubmission_(body) {
 
   var rows = sheet.getDataRange().getValues();
   var idColIdx = colHeaders.indexOf('submissionId');
-  for (var i = 1; i < rows.length; i++) {
-    if (String(rows[i][idColIdx]) === submissionId) {
-      sheet.getRange(i + 1, 1, 1, colHeaders.length).setValues([rowValues]);
-      return { submissionId: submissionId, mediaUrl: mediaUrl };
+  if (idColIdx >= 0) {
+    for (var i = 1; i < rows.length; i++) {
+      if (String(rows[i][idColIdx]).trim() === submissionId) {
+        sheet.getRange(i + 1, 1, 1, colHeaders.length).setValues([rowValues]);
+        return { submissionId: submissionId, mediaUrl: mediaUrl };
+      }
     }
   }
 
@@ -614,13 +699,22 @@ function saveSubmission_(body) {
   return { submissionId: submissionId, mediaUrl: mediaUrl };
 }
 
-function readSubmissions_() {
-  var headers = [
-    'submissionId', 'taskId', 'date', 'subject', 'studentId', 'studentName',
-    'type', 'mindmapBranches', 'keywords', 'mediaUrl', 'fileName', 'mimeType',
-    'fileSize', 'fileHash', 'mediaHash', 'imageFingerprint', 'videoLink', 'durationSec', 'submittedAt',
-  ];
-  var sheet = getOrCreateSheet_(SHEET_SUBMISSIONS, headers);
+function pickColValue_(obj, objLower, keys) {
+  for (var i = 0; i < keys.length; i++) {
+    var k = keys[i];
+    if (obj.hasOwnProperty(k) && obj[k] !== '' && obj[k] !== null && obj[k] !== undefined) {
+      return obj[k];
+    }
+    var lk = k.toLowerCase();
+    if (objLower.hasOwnProperty(lk) && objLower[lk] !== '' && objLower[lk] !== null && objLower[lk] !== undefined) {
+      return objLower[lk];
+    }
+  }
+  return '';
+}
+
+function readSubmissionsFromSheet_(sheet, sheetTag) {
+  if (!sheet || sheet.getLastRow() <= 1) return [];
   var data = sheet.getDataRange().getValues();
   if (data.length <= 1) return [];
 
@@ -630,34 +724,107 @@ function readSubmissions_() {
   for (var i = 1; i < data.length; i++) {
     var row = data[i];
     var obj = {};
+    var objLower = {};
     for (var c = 0; c < colHeaders.length; c++) {
-      obj[colHeaders[c]] = row[c];
+      var hdr = colHeaders[c];
+      if (!hdr) continue;
+      obj[hdr] = row[c];
+      objLower[hdr.toLowerCase()] = row[c];
     }
-    if (!obj.submissionId || !obj.studentId) continue;
+
+    var rawSubmittedAt = pickColValue_(obj, objLower, ['submittedAt', 'createdAt', 'timestamp', 'updatedAt']);
+    var submittedAtStr = rawSubmittedAt
+      ? (Object.prototype.toString.call(rawSubmittedAt) === '[object Date]'
+          ? rawSubmittedAt.toISOString()
+          : String(rawSubmittedAt).trim())
+      : '';
+
+    var rawDate = pickColValue_(obj, objLower, ['date', 'ngay', 'studyDate']);
+    var dateVal = normalizeDateStr_(rawDate) || normalizeDateStr_(submittedAtStr);
+
+    var studentCodeVal = String(pickColValue_(obj, objLower, ['studentCode', 'code', 'maHS', 'maHocSinh']) || '').trim();
+    var studentIdVal = String(pickColValue_(obj, objLower, ['studentId', 'idHS']) || studentCodeVal || '').trim();
+    var studentNameVal = String(pickColValue_(obj, objLower, ['studentName', 'name', 'hoTen', 'hoVaTen', 'tenHS', 'fullName']) || studentCodeVal || studentIdVal || '').trim();
+    var subjectVal = String(pickColValue_(obj, objLower, ['subject', 'mon', 'monHoc', 'subjectName']) || '').trim();
+
+    // Never drop rows solely because studentCode, taskId, fileName, driveFileUrl, or mindmapJson is empty.
+    // Skip only genuinely blank rows with neither student identity nor date.
+    if (!dateVal || (!studentNameVal && !studentCodeVal && !studentIdVal)) continue;
+
+    var rawSubmissionId = String(pickColValue_(obj, objLower, ['submissionId', 'id']) || '').trim();
+    var fallbackIdSeed = (studentCodeVal || studentIdVal || studentNameVal).replace(/\s+/g, '');
+    var submissionIdVal = rawSubmissionId || (
+      'row_' + (sheetTag || 'bn') + '_' + (i + 1) + '_' + dateVal + '_' +
+      subjectVal.replace(/\s+/g, '') + '_' + fallbackIdSeed
+    );
+
+    var mediaUrlVal = String(pickColValue_(obj, objLower, ['mediaUrl', 'driveFileUrl', 'fileUrl', 'driveUrl', 'url']) || '').trim();
+    var driveFileUrlVal = String(pickColValue_(obj, objLower, ['driveFileUrl', 'driveUrl', 'fileUrl']) || mediaUrlVal || '').trim();
+    var videoLinkVal = String(pickColValue_(obj, objLower, ['videoLink', 'videoUrl']) || '').trim();
+    var fileNameVal = String(pickColValue_(obj, objLower, ['fileName', 'tenTep']) || '').trim();
+    var mimeTypeVal = String(pickColValue_(obj, objLower, ['mimeType']) || '').trim();
+    var mindmapRawVal = pickColValue_(obj, objLower, ['mindmapBranches', 'mindmapJson', 'mindmap']);
+    var mindmapStr = mindmapRawVal
+      ? (typeof mindmapRawVal === 'string' ? mindmapRawVal : JSON.stringify(mindmapRawVal))
+      : '[]';
+    var rawTypeVal = pickColValue_(obj, objLower, ['type', 'loai', 'format']);
+
+    var finalType = inferSubmissionType_(
+      rawTypeVal,
+      mimeTypeVal,
+      fileNameVal,
+      mediaUrlVal || driveFileUrlVal,
+      videoLinkVal,
+      mindmapStr
+    );
 
     out.push({
-      submissionId: String(obj.submissionId),
-      taskId: obj.taskId ? String(obj.taskId) : '',
-      date: normalizeDateStr_(obj.date),
-      subject: String(obj.subject || ''),
-      studentId: String(obj.studentId),
-      studentName: String(obj.studentName || obj.studentId),
-      type: String(obj.type || 'mindmap'),
-      mindmapBranches: obj.mindmapBranches ? String(obj.mindmapBranches) : '[]',
-      keywords: String(obj.keywords || ''),
-      mediaUrl: obj.mediaUrl ? String(obj.mediaUrl) : '',
-      fileName: obj.fileName ? String(obj.fileName) : '',
-      mimeType: obj.mimeType ? String(obj.mimeType) : '',
-      fileSize: Number(obj.fileSize || 0),
-      fileHash: obj.fileHash ? String(obj.fileHash) : '',
-      mediaHash: obj.mediaHash ? String(obj.mediaHash) : '',
-      imageFingerprint: obj.imageFingerprint ? String(obj.imageFingerprint) : '',
-      videoLink: obj.videoLink ? String(obj.videoLink) : '',
-      durationSec: Number(obj.durationSec || 0),
-      submittedAt: String(obj.submittedAt || ''),
+      submissionId: submissionIdVal,
+      taskId: String(pickColValue_(obj, objLower, ['taskId']) || '').trim(),
+      date: dateVal,
+      subject: subjectVal || 'Chưa rõ môn',
+      studentId: studentIdVal,
+      studentCode: studentCodeVal,
+      studentName: studentNameVal,
+      type: finalType,
+      mindmapBranches: mindmapStr,
+      keywords: String(pickColValue_(obj, objLower, ['keywords', 'tuKhoa', 'yChinh']) || ''),
+      mediaUrl: mediaUrlVal || driveFileUrlVal,
+      driveFileUrl: driveFileUrlVal,
+      fileName: fileNameVal,
+      mimeType: mimeTypeVal,
+      fileSize: Number(pickColValue_(obj, objLower, ['fileSize']) || 0),
+      fileHash: String(pickColValue_(obj, objLower, ['fileHash']) || ''),
+      mediaHash: String(pickColValue_(obj, objLower, ['mediaHash']) || ''),
+      imageFingerprint: String(pickColValue_(obj, objLower, ['imageFingerprint']) || ''),
+      videoLink: videoLinkVal,
+      durationSec: Number(pickColValue_(obj, objLower, ['durationSec']) || 0),
+      submittedAt: submittedAtStr,
     });
   }
   return out;
+}
+
+function readSubmissions_() {
+  var sheet = getOrCreateSheet_(SHEET_SUBMISSIONS, getSubmissionHeaders_());
+  var mainSubs = readSubmissionsFromSheet_(sheet, 'bn');
+
+  // Also merge any non-duplicate rows from legacy "Submissions" sheet if present
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var legacySheet = ss.getSheetByName('Submissions');
+  if (!legacySheet || legacySheet.getLastRow() <= 1) {
+    return mainSubs;
+  }
+
+  var byId = {};
+  mainSubs.forEach(function (s) { byId[s.submissionId] = true; });
+  readSubmissionsFromSheet_(legacySheet, 'leg').forEach(function (s) {
+    if (!byId[s.submissionId]) {
+      byId[s.submissionId] = true;
+      mainSubs.push(s);
+    }
+  });
+  return mainSubs;
 }
 
 function getClassLogHeaders_() {
