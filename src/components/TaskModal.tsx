@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   BookOpenCheck,
@@ -16,7 +16,7 @@ import {
   suggestNextLessonFromClassLog,
 } from '../utils/lessonProgress';
 import { formatDateVi } from '../utils/vietnamese';
-import { MindmapEditor } from './MindmapEditor';
+import { MindmapEditor, MindmapEditorHandle } from './MindmapEditor';
 
 interface TaskModalProps {
   date: string;
@@ -51,6 +51,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [appliedNotice, setAppliedNotice] = useState<string | null>(null);
+  const mindmapEditorRef = useRef<MindmapEditorHandle>(null);
 
   // 1. Tự động suy luận gợi ý tên bài / nội dung tiếp theo từ nhật ký Cán bộ lớp
   const suggestion = useMemo(
@@ -111,7 +112,8 @@ export const TaskModal: React.FC<TaskModalProps> = ({
     setError(null);
     setSaving(true);
     try {
-      const cleanedBranches = suggestedMindmap
+      const latestSuggested = mindmapEditorRef.current?.commitPendingKeywords() ?? suggestedMindmap;
+      const cleanedBranches = latestSuggested
         .map((b) => ({
           ...b,
           title: b.title.trim(),
@@ -392,7 +394,11 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                 Tạo khung gợi ý nhanh
               </button>
             </div>
-            <MindmapEditor branches={suggestedMindmap} onChange={setSuggestedMindmap} />
+            <MindmapEditor
+              ref={mindmapEditorRef}
+              branches={suggestedMindmap}
+              onChange={setSuggestedMindmap}
+            />
           </div>
 
           {error && (

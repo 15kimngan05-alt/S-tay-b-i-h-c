@@ -117,6 +117,7 @@ function doPost(e) {
         ok: true,
         submissionId: saved.submissionId,
         mediaUrl: saved.mediaUrl || '',
+        mindmapJson: saved.mindmapJson || '[]',
       });
     }
 
@@ -590,9 +591,57 @@ function saveMediaToDrive_(dateStr, subject, studentId, fileName, mimeType, file
 function getSubmissionHeaders_() {
   return [
     'submissionId', 'taskId', 'date', 'subject', 'studentId', 'studentCode', 'studentName',
-    'type', 'mindmapBranches', 'keywords', 'mediaUrl', 'fileName', 'mimeType',
+    'type', 'mindmapJson', 'mindmapBranches', 'keywords', 'mediaUrl', 'driveFileUrl', 'fileName', 'mimeType',
     'fileSize', 'fileHash', 'mediaHash', 'imageFingerprint', 'videoLink', 'durationSec', 'submittedAt',
   ];
+}
+
+function parseMindmapRaw_(raw) {
+  var cur = raw;
+  for (var depth = 0; depth < 3; depth++) {
+    if (cur === null || cur === undefined) return null;
+    if (typeof cur !== 'string') return cur;
+    var trimmed = cur.trim();
+    if (!trimmed) return null;
+    try {
+      cur = JSON.parse(trimmed);
+    } catch (err) {
+      return null;
+    }
+  }
+  return (cur !== null && cur !== undefined) ? cur : null;
+}
+
+function isNonEmptyMindmapValue_(parsed) {
+  if (!parsed) return false;
+  if (Object.prototype.toString.call(parsed) === '[object Array]') {
+    return parsed.length > 0;
+  }
+  if (typeof parsed === 'object') {
+    if (parsed.nodes && Object.prototype.toString.call(parsed.nodes) === '[object Array]' && parsed.nodes.length > 0) {
+      return true;
+    }
+    var nested = parsed.branches || parsed.mindmapBranches || parsed.children || parsed.items || parsed.data;
+    if (nested && Object.prototype.toString.call(nested) === '[object Array]' && nested.length > 0) {
+      return true;
+    }
+    if (parsed.title || parsed.label || parsed.text || parsed.name) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function normalizeMindmapStringFromCandidates_(candidates) {
+  for (var i = 0; i < candidates.length; i++) {
+    var cand = candidates[i];
+    if (cand === null || cand === undefined || cand === '') continue;
+    var parsed = parseMindmapRaw_(cand);
+    if (isNonEmptyMindmapValue_(parsed)) {
+      return JSON.stringify(parsed);
+    }
+  }
+  return '[]';
 }
 
 function inferSubmissionType_(rawType, mimeType, fileName, mediaUrl, videoLink, mindmapRaw) {
@@ -601,13 +650,17 @@ function inferSubmissionType_(rawType, mimeType, fileName, mediaUrl, videoLink, 
   var fname = String(fileName || '').trim().toLowerCase();
   var url = String(mediaUrl || '').trim();
   var vlink = String(videoLink || '').trim();
-  var mm = String(mindmapRaw || '').trim();
-  var hasMindmap = Boolean(mm && mm !== '[]' && mm !== 'null' && mm !== '{}');
+  var parsedMindmap = parseMindmapRaw_(mindmapRaw);
+  var hasMindmap = isNonEmptyMindmapValue_(parsedMindmap);
+  var hasAnyMediaRef = Boolean(url || vlink || mime || fname);
 
-  if (t === 'image' || t === 'audio' || t === 'video') {
+  if (t === 'mindmap' && (hasMindmap || !hasAnyMediaRef)) {
+    return 'mindmap';
+  }
+  if ((t === 'image' || t === 'audio' || t === 'video') && (hasAnyMediaRef || !hasMindmap)) {
     return t;
   }
-  if (t === 'mindmap' && (hasMindmap || (!url && !vlink))) {
+  if (hasMindmap && !hasAnyMediaRef) {
     return 'mindmap';
   }
 
@@ -653,17 +706,32 @@ function saveSubmission_(body) {
     );
   }
 
-  var mindmapStr = JSON.stringify(body.mindmapBranches || []);
+  var mindmapStr = normalizeMindmapStringFromCandidates_([
+    body.mindmapJson,
+    body.mindmapBranches,
+    body.mindmap,
+    body.mindmapData,
+    body.soDoTuDuy,
+    body.nodes ? { nodes: body.nodes, edges: body.edges || body.links || [] } : null,
+  ]);
+  var finalType = inferSubmissionType_(
+    body.type,
+    body.mimeType,
+    body.fileName,
+    mediaUrl,
+    body.videoLink,
+    mindmapStr
+  );
 
   var recordMap = {
     submissionId: submissionId,
-    taskId: String(body.taskId || ''),
+    taskId: String(body.taskId || '').trim(),
     date: "'" + dateNormalized,
     subject: String(body.subject || '').trim(),
     studentId: studentId,
     studentCode: studentCode,
     studentName: String(body.studentName || '').trim(),
-    type: String(body.type || 'mindmap'),
+    type: finalType,
     mindmapBranches: mindmapStr,
     mindmapJson: mindmapStr,
     keywords: String(body.keywords || ''),
@@ -690,13 +758,13 @@ function saveSubmission_(body) {
     for (var i = 1; i < rows.length; i++) {
       if (String(rows[i][idColIdx]).trim() === submissionId) {
         sheet.getRange(i + 1, 1, 1, colHeaders.length).setValues([rowValues]);
-        return { submissionId: submissionId, mediaUrl: mediaUrl };
+        return { submissionId: submissionId, mediaUrl: mediaUrl, mindmapJson: mindmapStr };
       }
     }
   }
 
   sheet.appendRow(rowValues);
-  return { submissionId: submissionId, mediaUrl: mediaUrl };
+  return { submissionId: submissionId, mediaUrl: mediaUrl, mindmapJson: mindmapStr };
 }
 
 function pickColValue_(obj, objLower, keys) {
@@ -763,10 +831,13 @@ function readSubmissionsFromSheet_(sheet, sheetTag) {
     var videoLinkVal = String(pickColValue_(obj, objLower, ['videoLink', 'videoUrl']) || '').trim();
     var fileNameVal = String(pickColValue_(obj, objLower, ['fileName', 'tenTep']) || '').trim();
     var mimeTypeVal = String(pickColValue_(obj, objLower, ['mimeType']) || '').trim();
-    var mindmapRawVal = pickColValue_(obj, objLower, ['mindmapBranches', 'mindmapJson', 'mindmap']);
-    var mindmapStr = mindmapRawVal
-      ? (typeof mindmapRawVal === 'string' ? mindmapRawVal : JSON.stringify(mindmapRawVal))
-      : '[]';
+    var mindmapStr = normalizeMindmapStringFromCandidates_([
+      pickColValue_(obj, objLower, ['mindmapJson']),
+      pickColValue_(obj, objLower, ['mindmapBranches']),
+      pickColValue_(obj, objLower, ['mindmap']),
+      pickColValue_(obj, objLower, ['mindmapData']),
+      pickColValue_(obj, objLower, ['soDoTuDuy']),
+    ]);
     var rawTypeVal = pickColValue_(obj, objLower, ['type', 'loai', 'format']);
 
     var finalType = inferSubmissionType_(
@@ -787,6 +858,7 @@ function readSubmissionsFromSheet_(sheet, sheetTag) {
       studentCode: studentCodeVal,
       studentName: studentNameVal,
       type: finalType,
+      mindmapJson: mindmapStr,
       mindmapBranches: mindmapStr,
       keywords: String(pickColValue_(obj, objLower, ['keywords', 'tuKhoa', 'yChinh']) || ''),
       mediaUrl: mediaUrlVal || driveFileUrlVal,

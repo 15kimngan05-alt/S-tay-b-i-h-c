@@ -41,6 +41,7 @@ export interface Submission {
   studentName: string;
   type: SubmissionType;
   mindmapBranches: MindmapBranch[];
+  mindmapJson?: string; // Valid JSON string representation of the student's mindmap
   keywords: string; // Concise main points/keywords for comparison
   mediaUrl?: string; // Google Drive / remote URL returned by GAS or pasted video link
   driveFileUrl?: string; // Alias from BaiNop Google Sheet column

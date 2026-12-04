@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   BookOpen,
   Calendar,
@@ -28,6 +28,11 @@ import {
 } from '../types';
 import { EncodedMedia, prepareFileForUpload, prepareImageForUpload } from '../utils/media';
 import {
+  cleanMindmapBranches,
+  getSubmissionMindmapBranches,
+  serializeMindmapBranchesToJson,
+} from '../utils/mindmap';
+import {
   doesSubmissionBelongToStudent,
   formatDateVi,
   formatTimeShort,
@@ -35,7 +40,7 @@ import {
 } from '../utils/vietnamese';
 import { AudioRecorder } from './AudioRecorder';
 import { MediaPreview } from './MediaPreview';
-import { MindmapEditor } from './MindmapEditor';
+import { MindmapEditor, MindmapEditorHandle } from './MindmapEditor';
 import { MindmapViewer } from './MindmapViewer';
 
 interface StudentViewProps {
@@ -142,6 +147,8 @@ export const StudentView: React.FC<StudentViewProps> = ({
   const [formError, setFormError] = useState<string | null>(null);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
 
+  const mindmapEditorRef = useRef<MindmapEditorHandle>(null);
+
   const getEffectiveSuggestion = (task: StudyTask): MindmapBranch[] => {
     if (task.suggestedMindmap && task.suggestedMindmap.length > 0) {
       return task.suggestedMindmap;
@@ -151,6 +158,7 @@ export const StudentView: React.FC<StudentViewProps> = ({
 
   const openSubmitModal = (task: StudyTask, presetBranches?: MindmapBranch[]) => {
     const existing = studentDaySubmissions.get(normalizeSubjectKey(task.subject));
+    const existingBranches = getSubmissionMindmapBranches(existing);
     setActiveSubmitTask(task);
     setFormError(null);
 
@@ -161,8 +169,8 @@ export const StudentView: React.FC<StudentViewProps> = ({
     } else if (existing) {
       setSubType(existing.type);
       setBranches(
-        existing.mindmapBranches.length > 0
-          ? existing.mindmapBranches
+        existingBranches.length > 0
+          ? existingBranches
           : [{ id: 'sb_1', title: '1. Ý chính', keywords: [] }],
       );
       setKeywords(existing.keywords || '');
@@ -218,26 +226,38 @@ export const StudentView: React.FC<StudentViewProps> = ({
 
     let mediaToSend: EncodedMedia | null = null;
     let cleanedBranches: MindmapBranch[] = [];
+    const trimmedKeywords = keywords.trim();
 
     if (subType === 'mindmap') {
-      cleanedBranches = branches
-        .map((b) => ({
-          ...b,
-          title: b.title.trim(),
-          keywords: b.keywords.map((k) => k.trim()).filter(Boolean),
-        }))
-        .filter((b) => b.title || b.keywords.length > 0);
+      // Flush any typed-but-unsubmitted keyword inputs directly from the editor ref right at submit time
+      const latestBranches = mindmapEditorRef.current?.commitPendingKeywords() ?? branches;
+      cleanedBranches = cleanMindmapBranches(latestBranches);
 
-      if (cleanedBranches.length === 0 && !keywords.trim()) {
+      if (cleanedBranches.length === 0 && !trimmedKeywords) {
         setFormError('Em hãy nhập ít nhất 1 nhánh sơ đồ hoặc từ khóa trọng tâm trước khi nộp.');
         return;
+      }
+
+      // If student typed notes only in the bottom keywords textarea without any branch, preserve them as a valid mindmap branch
+      if (cleanedBranches.length === 0 && trimmedKeywords) {
+        const kwItems = trimmedKeywords
+          .split(/[;\n,]+/)
+          .map((s) => s.trim())
+          .filter(Boolean);
+        cleanedBranches = [
+          {
+            id: `sb_summary_${Date.now()}`,
+            title: activeSubmitTask.lessonTitle || 'Nội dung tóm tắt',
+            keywords: kwItems.length > 0 ? kwItems : [trimmedKeywords],
+          },
+        ];
       }
     } else if (subType === 'image') {
       if (!imageMedia) {
         setFormError('Em hãy chọn hoặc chụp ảnh sơ đồ tư duy vẽ tay trước khi nộp.');
         return;
       }
-      if (!keywords.trim()) {
+      if (!trimmedKeywords) {
         setFormError('Em hãy nhập ngắn gọn "Các ý / từ khóa chính" trong ảnh để giáo viên đối chiếu.');
         return;
       }
@@ -263,6 +283,8 @@ export const StudentView: React.FC<StudentViewProps> = ({
       }
     }
 
+    const mindmapJson = serializeMindmapBranchesToJson(cleanedBranches);
+
     setSubmitting(true);
     try {
       const submissionId = `sub_${selectedDate}_${activeStudent.id}_${activeSubmitTask.taskId}_${Date.now().toString(36)}`;
@@ -274,10 +296,11 @@ export const StudentView: React.FC<StudentViewProps> = ({
           subject: activeSubmitTask.subject,
           studentId: activeStudent.id,
           studentCode: activeStudent.studentCode || activeStudent.id,
-          studentName: activeStudent.name,
+          studentName: activeStudent.studentName || activeStudent.name,
           type: subType,
           mindmapBranches: cleanedBranches,
-          keywords: keywords.trim(),
+          mindmapJson,
+          keywords: trimmedKeywords,
           fileName: mediaToSend?.fileName,
           mimeType: mediaToSend?.mimeType,
           fileSize: mediaToSend?.fileSize,
@@ -550,13 +573,17 @@ export const StudentView: React.FC<StudentViewProps> = ({
                       )}
                     </div>
                     <MediaPreview submission={sub} />
-                    {sub.mindmapBranches.length > 0 && (
-                      <MindmapViewer
-                        centerTitle={`${task.subject} — ${activeStudent?.name}`}
-                        branches={sub.mindmapBranches}
-                        compact
-                      />
-                    )}
+                    {(() => {
+                      const subBranches = getSubmissionMindmapBranches(sub);
+                      if (subBranches.length === 0) return null;
+                      return (
+                        <MindmapViewer
+                          centerTitle={`${task.subject} — ${activeStudent?.name}`}
+                          branches={subBranches}
+                          compact
+                        />
+                      );
+                    })()}
                   </div>
                 )}
               </article>
@@ -592,13 +619,17 @@ export const StudentView: React.FC<StudentViewProps> = ({
                         <strong>Từ khóa chính:</strong> {sub.keywords}
                       </p>
                     )}
-                    {sub.mindmapBranches.length > 0 && (
-                      <MindmapViewer
-                        centerTitle={`${sub.subject} — ${activeStudent?.name}`}
-                        branches={sub.mindmapBranches}
-                        compact
-                      />
-                    )}
+                    {(() => {
+                      const subBranches = getSubmissionMindmapBranches(sub);
+                      if (subBranches.length === 0) return null;
+                      return (
+                        <MindmapViewer
+                          centerTitle={`${sub.subject} — ${activeStudent?.name}`}
+                          branches={subBranches}
+                          compact
+                        />
+                      );
+                    })()}
                   </div>
                 ))}
               </div>
@@ -681,7 +712,7 @@ export const StudentView: React.FC<StudentViewProps> = ({
                       Chèn khung gợi ý
                     </button>
                   </div>
-                  <MindmapEditor branches={branches} onChange={setBranches} />
+                  <MindmapEditor ref={mindmapEditorRef} branches={branches} onChange={setBranches} />
                 </div>
               )}
 

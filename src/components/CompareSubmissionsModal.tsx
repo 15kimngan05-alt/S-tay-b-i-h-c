@@ -2,6 +2,7 @@ import React from 'react';
 import { AlertTriangle, FileText, Paperclip, X } from 'lucide-react';
 import { DuplicatePair, MultiSubjectReuseGroup, Submission } from '../types';
 import { formatBytes } from '../utils/media';
+import { getSubmissionMindmapBranches } from '../utils/mindmap';
 import { formatDateVi, formatTimeShort } from '../utils/vietnamese';
 import { MediaPreview } from './MediaPreview';
 import { MindmapViewer } from './MindmapViewer';
@@ -82,17 +83,23 @@ const SubmissionColumn: React.FC<{
       </div>
 
       {/* Mindmap branches */}
-      {sub.mindmapBranches.length > 0 && (
-        <div className="rounded-xl border border-slate-200 bg-white p-3">
-          <p className="mb-2 text-xs font-semibold text-slate-600">Sơ đồ nhánh đã nộp</p>
-          <MindmapViewer
-            centerTitle={`${sub.subject} — ${sub.studentName}`}
-            branches={sub.mindmapBranches}
-            highlightKeywords={highlightKeywords}
-            compact
-          />
-        </div>
-      )}
+      {(() => {
+        const subBranches = getSubmissionMindmapBranches(sub);
+        if (subBranches.length === 0) return null;
+        return (
+          <div className="rounded-xl border border-slate-200 bg-white p-3">
+            <p className="mb-2 text-xs font-semibold text-slate-600">
+              Sơ đồ nhánh đã nộp ({subBranches.length} nhánh)
+            </p>
+            <MindmapViewer
+              centerTitle={`${sub.subject} — ${sub.studentName}`}
+              branches={subBranches}
+              highlightKeywords={highlightKeywords}
+              compact
+            />
+          </div>
+        );
+      })()}
     </div>
   );
 };

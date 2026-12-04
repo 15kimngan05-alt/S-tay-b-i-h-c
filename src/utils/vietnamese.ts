@@ -8,6 +8,7 @@ import {
   StudyTask,
   Submission,
 } from '../types';
+import { getSubmissionMindmapBranches } from './mindmap';
 
 const VIETNAMESE_STOPWORDS = new Set([
   'la', 'va', 'cua', 'cho', 'trong', 'voi', 'cac', 'nhung', 'mot',
@@ -157,7 +158,7 @@ export function findMatchingStudent(
 
 export function extractSubmissionTextParts(sub: Submission): string[] {
   const parts: string[] = [];
-  for (const branch of sub.mindmapBranches || []) {
+  for (const branch of getSubmissionMindmapBranches(sub)) {
     if (branch.title && branch.title.trim()) {
       parts.push(branch.title.trim());
     }

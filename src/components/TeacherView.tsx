@@ -36,6 +36,7 @@ import {
   findLatestClassLogForSubject,
   getProgressStatusLabel,
 } from '../utils/lessonProgress';
+import { getSubmissionMindmapBranches } from '../utils/mindmap';
 import {
   computeGlobalDuplicateAnalysis,
   findMatchingStudent,
@@ -1793,20 +1794,38 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                         </div>
                       )}
 
-                      {/* Branch Mindmap */}
-                      {inspectedSubmission.mindmapBranches.length > 0 && (
-                        <div>
-                          <p className="mb-2 text-xs font-semibold text-slate-600">
-                            Chi tiết sơ đồ nhánh đã nộp:
-                          </p>
-                          <MindmapViewer
-                            centerTitle={`${activeSubjectLabel} — ${inspectedStudent?.name || inspectedSubmission.studentName}`}
-                            branches={inspectedSubmission.mindmapBranches}
-                            highlightKeywords={inspectedMatches[0]?.sharedKeywords || []}
-                            compact
-                          />
-                        </div>
-                      )}
+                      {/* Branch Mindmap (always shown when valid mindmapBranches or mindmapJson exists, even if driveFileUrl is empty) */}
+                      {(() => {
+                        const inspectedBranches = getSubmissionMindmapBranches(inspectedSubmission);
+                        if (inspectedBranches.length > 0) {
+                          return (
+                            <div>
+                              <p className="mb-2 text-xs font-semibold text-slate-600 tabular-nums">
+                                Sơ đồ tư duy đã nộp ({inspectedBranches.length} nhánh):
+                              </p>
+                              <MindmapViewer
+                                centerTitle={`${activeSubjectLabel} — ${inspectedStudent?.name || inspectedSubmission.studentName}`}
+                                branches={inspectedBranches}
+                                highlightKeywords={inspectedMatches[0]?.sharedKeywords || []}
+                                compact
+                              />
+                            </div>
+                          );
+                        }
+                        if (
+                          inspectedSubmission.type === 'mindmap' &&
+                          !inspectedSubmission.keywords &&
+                          !inspectedSubmission.mediaUrl &&
+                          !inspectedSubmission.driveFileUrl
+                        ) {
+                          return (
+                            <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50 px-4 py-4 text-center text-xs text-slate-500">
+                              Bài nộp sơ đồ tư duy chưa có nhánh hoặc nội dung chi tiết.
+                            </div>
+                          );
+                        }
+                        return null;
+                      })()}
                     </div>
                   )}
                 </div>
