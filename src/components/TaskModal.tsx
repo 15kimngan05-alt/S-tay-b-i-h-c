@@ -9,7 +9,7 @@ import {
   X,
 } from 'lucide-react';
 import { generateSuggestedMindmap, POPULAR_SUBJECTS } from '../data/defaultStudents';
-import { ClassLessonLog, MindmapBranch, StudyTask } from '../types';
+import { ClassLessonLog, MindmapBranch, StudyTask, AttachmentFile } from '../types';
 import {
   compareTaskWithClassLog,
   getProgressStatusLabel,
@@ -17,6 +17,7 @@ import {
 } from '../utils/lessonProgress';
 import { formatDateVi } from '../utils/vietnamese';
 import { MindmapEditor, MindmapEditorHandle } from './MindmapEditor';
+import { MultiFileDropzone } from './MultiFileDropzone';
 
 interface TaskModalProps {
   date: string;
@@ -47,6 +48,9 @@ export const TaskModal: React.FC<TaskModalProps> = ({
           { id: 'b1', title: '1. Ý trọng tâm 1', keywords: [] },
           { id: 'b2', title: '2. Ý trọng tâm 2', keywords: [] },
         ],
+  );
+  const [attachments, setAttachments] = useState<AttachmentFile[]>(
+    initialTask?.attachments || [],
   );
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -131,6 +135,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
         focusContent: focusContent.trim(),
         deadline: deadline.trim(),
         suggestedMindmap: cleanedBranches,
+        attachments: attachments.length > 0 ? attachments : undefined,
         updatedAt: new Date().toISOString(),
       });
       if (res.synced) {
@@ -364,16 +369,26 @@ export const TaskModal: React.FC<TaskModalProps> = ({
             </div>
           </div>
 
-          <div>
-            <label className="block text-sm font-semibold text-slate-900">
-              Hướng dẫn ngắn cho học sinh
-            </label>
-            <textarea
-              rows={2}
-              value={focusContent}
-              onChange={(e) => setFocusContent(e.target.value)}
-              placeholder="Ghi chú ngắn gọn các ý cần nắm, phần dễ nhầm hoặc yêu cầu riêng..."
-              className="mt-1.5 w-full rounded-xl border border-slate-300 px-3.5 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none"
+          <div className="space-y-3">
+            <div>
+              <label className="block text-sm font-semibold text-slate-900">
+                Hướng dẫn ngắn cho học sinh
+              </label>
+              <textarea
+                rows={2}
+                value={focusContent}
+                onChange={(e) => setFocusContent(e.target.value)}
+                placeholder="Ghi chú ngắn gọn các ý cần nắm, phần dễ nhầm hoặc yêu cầu riêng..."
+                className="mt-1.5 w-full rounded-xl border border-slate-300 px-3.5 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none"
+              />
+            </div>
+
+            <MultiFileDropzone
+              items={attachments}
+              onChange={(nextItems) => setAttachments(nextItems)}
+              title="Tài liệu đính kèm cho Hướng dẫn ngắn (Word, Excel, PDF, hình ảnh, âm thanh...)"
+              subtitle="Học sinh có thể xem, nghe hoặc tải trực tiếp các tệp này khi làm bài (lưu riêng trên Drive)."
+              compact
             />
           </div>
 

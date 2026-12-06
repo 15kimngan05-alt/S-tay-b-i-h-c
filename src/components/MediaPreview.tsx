@@ -7,6 +7,7 @@ import {
   getDrivePreviewIframeUrl,
   getPlayableMediaUrl,
 } from '../utils/vietnamese';
+import { AttachmentPreviewList, resolveSubmissionAttachments } from './AttachmentPreviewList';
 
 interface MediaPreviewProps {
   submission: Submission;
@@ -16,6 +17,10 @@ export const MediaPreview: React.FC<MediaPreviewProps> = ({ submission }) => {
   const [localDataUrl, setLocalDataUrl] = useState<string | null>(null);
   const [zoomOpen, setZoomOpen] = useState(false);
   const [imgLoadFailed, setImgLoadFailed] = useState(false);
+
+  const resolvedAttachments = resolveSubmissionAttachments(submission);
+  const hasMultiOrDocAttachments =
+    submission.type === 'file' || (submission.attachments && submission.attachments.length > 0);
 
   useEffect(() => {
     let active = true;
@@ -32,6 +37,10 @@ export const MediaPreview: React.FC<MediaPreviewProps> = ({ submission }) => {
       active = false;
     };
   }, [submission.submissionId, submission.localPreviewKey, submission.mediaUrl, submission.driveFileUrl]);
+
+  if (hasMultiOrDocAttachments && resolvedAttachments.length > 0) {
+    return <AttachmentPreviewList attachments={resolvedAttachments} compact />;
+  }
 
   const rawRemoteUrl = submission.mediaUrl || submission.driveFileUrl || submission.videoLink;
   const effectiveSource = localDataUrl || rawRemoteUrl;

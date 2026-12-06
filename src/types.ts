@@ -2,7 +2,22 @@ export type AppMode = 'student' | 'class_officer' | 'teacher';
 
 export type LessonProgressStatus = 'completed' | 'in_progress' | 'needs_review';
 
-export type SubmissionType = 'mindmap' | 'image' | 'audio' | 'video';
+export type SubmissionType = 'mindmap' | 'image' | 'audio' | 'video' | 'file';
+
+export type SubmissionReviewStatus = 'unreviewed' | 'checked' | 'resubmit_required';
+
+export interface AttachmentFile {
+  fileId: string;
+  fileName: string;
+  mimeType: string;
+  fileSize: number;
+  url?: string; // Google Drive or remote URL (never Base64 in Sheets)
+  localPreviewKey?: string; // IndexedDB key for immediate offline/local preview & download
+  fileHash?: string;
+  mediaHash?: string;
+  imageFingerprint?: string;
+  uploadedAt?: string;
+}
 
 export interface Student {
   id: string; // e.g., "HS01" .. "HS44" or studentCode
@@ -28,6 +43,7 @@ export interface StudyTask {
   focusContent: string;
   deadline?: string; // Optional, e.g. "20:30"
   suggestedMindmap: MindmapBranch[];
+  attachments?: AttachmentFile[]; // Tài liệu đính kèm trong Hướng dẫn ngắn (tách riêng khỏi bài nộp HS)
   updatedAt: string;
 }
 
@@ -43,6 +59,7 @@ export interface Submission {
   mindmapBranches: MindmapBranch[];
   mindmapJson?: string; // Valid JSON string representation of the student's mindmap
   keywords: string; // Concise main points/keywords for comparison
+  attachments?: AttachmentFile[]; // Danh sách nhiều tệp bài làm (Word, Excel, PDF, ảnh, âm thanh...)
   mediaUrl?: string; // Google Drive / remote URL returned by GAS or pasted video link
   driveFileUrl?: string; // Alias from BaiNop Google Sheet column
   localPreviewKey?: string; // IndexedDB key or data URL for local preview before sync
@@ -55,6 +72,10 @@ export interface Submission {
   videoLink?: string;
   durationSec?: number;
   submittedAt: string;
+  reviewStatus?: SubmissionReviewStatus; // Trạng thái kiểm soát của GVCN / Cán bộ lớp
+  reviewNote?: string; // Ghi chú phản hồi ngắn
+  reviewedBy?: string;
+  reviewedAt?: string;
   syncStatus: 'synced' | 'pending' | 'error';
   syncError?: string;
 }
@@ -123,6 +144,7 @@ export interface ClassLessonLog {
   taughtSection: string;
   progressStatus: LessonProgressStatus;
   note: string;
+  attachments?: AttachmentFile[]; // Tài liệu đính kèm trong Ghi chú tiến độ (tách riêng khỏi bài nộp HS)
   recordedBy: string;
   updatedAt: string;
   syncStatus?: 'synced' | 'pending' | 'error';
@@ -134,6 +156,7 @@ export type PendingActionType =
   | 'saveTask'
   | 'deleteTask'
   | 'submitWork'
+  | 'reviewSubmission'
   | 'saveClassLog'
   | 'deleteClassLog';
 

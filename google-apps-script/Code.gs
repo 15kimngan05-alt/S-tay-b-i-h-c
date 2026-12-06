@@ -98,7 +98,11 @@ function doPost(e) {
 
     if (action === 'saveTask') {
       var savedTask = saveTask_(body);
-      return jsonResponse_({ ok: true, taskId: savedTask.taskId });
+      return jsonResponse_({
+        ok: true,
+        taskId: savedTask.taskId,
+        attachments: savedTask.attachments || [],
+      });
     }
 
     if (action === 'deleteTask') {
@@ -111,6 +115,31 @@ function doPost(e) {
       });
     }
 
+    if (action === 'uploadAttachment') {
+      var upDate = normalizeDateStr_(body.date);
+      var upSubject = String(body.subject || 'Chung').trim();
+      var upCategory = String(body.category || 'submission').trim();
+      var upOwner = String(body.ownerTag || body.studentId || body.recordedBy || '').trim();
+      var upFileName = String(body.fileName || ('file_' + Date.now())).trim();
+      var upMimeType = String(body.mimeType || 'application/octet-stream').trim();
+      var upBase64 = String(body.fileBase64 || '');
+      if (!upBase64) {
+        return jsonResponse_({ ok: false, error: 'Thiếu dữ liệu tệp fileBase64 để tải lên Drive.' });
+      }
+      var upUrl = upCategory === 'guide'
+        ? saveGuideMediaToDrive_(upDate, upSubject, upOwner || 'HuongDan', upFileName, upMimeType, upBase64)
+        : saveMediaToDrive_(upDate, upSubject, upOwner, upFileName, upMimeType, upBase64);
+      return jsonResponse_({
+        ok: true,
+        fileId: String(body.fileId || ''),
+        url: upUrl,
+        driveFileUrl: upUrl,
+        fileName: upFileName,
+        mimeType: upMimeType,
+        fileSize: Number(body.fileSize || 0),
+      });
+    }
+
     if (action === 'submitWork') {
       var saved = saveSubmission_(body);
       return jsonResponse_({
@@ -118,12 +147,30 @@ function doPost(e) {
         submissionId: saved.submissionId,
         mediaUrl: saved.mediaUrl || '',
         mindmapJson: saved.mindmapJson || '[]',
+        attachments: saved.attachments || [],
+      });
+    }
+
+    if (action === 'reviewSubmission') {
+      var reviewed = reviewSubmission_(body);
+      return jsonResponse_({
+        ok: reviewed.ok,
+        submissionId: reviewed.submissionId,
+        reviewStatus: reviewed.reviewStatus,
+        reviewNote: reviewed.reviewNote,
+        reviewedBy: reviewed.reviewedBy,
+        reviewedAt: reviewed.reviewedAt,
+        error: reviewed.error || '',
       });
     }
 
     if (action === 'saveClassLog') {
       var savedLog = saveClassLog_(body);
-      return jsonResponse_({ ok: true, logId: savedLog.logId });
+      return jsonResponse_({
+        ok: true,
+        logId: savedLog.logId,
+        attachments: savedLog.attachments || [],
+      });
     }
 
     if (action === 'deleteClassLog') {
@@ -402,7 +449,7 @@ function readStudents_() {
 }
 
 function getTaskHeaders_() {
-  return ['taskId', 'date', 'subject', 'lessonTitle', 'focusContent', 'deadline', 'suggestedMindmap', 'updatedAt'];
+  return ['taskId', 'date', 'subject', 'lessonTitle', 'focusContent', 'deadline', 'suggestedMindmap', 'attachmentsJson', 'updatedAt'];
 }
 
 function saveTask_(task) {
@@ -414,19 +461,30 @@ function saveTask_(task) {
 
   var taskId = String(task.taskId || task.id || ('task_' + Date.now())).trim();
   var dateNormalized = normalizeDateStr_(task.date);
+  var subjectStr = String(task.subject || '').trim();
 
   // If this taskId was previously marked deleted, unmark it because it is being explicitly saved now
   removeDeletedTaskId_(taskId);
+
+  var mergedAttachments = processFilesToUploadAndMerge_(
+    task.attachments !== undefined ? task.attachments : task.attachmentsJson,
+    task.filesToUpload,
+    'guide',
+    dateNormalized,
+    subjectStr,
+    'GV_HuongDan'
+  );
 
   var recordMap = {
     taskId: taskId,
     id: taskId,
     date: "'" + dateNormalized,
-    subject: String(task.subject || '').trim(),
+    subject: subjectStr,
     lessonTitle: String(task.lessonTitle || '').trim(),
     focusContent: String(task.focusContent || '').trim(),
     deadline: String(task.deadline || '').trim(),
     suggestedMindmap: JSON.stringify(task.suggestedMindmap || []),
+    attachmentsJson: JSON.stringify(mergedAttachments),
     updatedAt: String(task.updatedAt || new Date().toISOString()),
   };
 
@@ -442,11 +500,11 @@ function saveTask_(task) {
     var existingId = idColIdx >= 0 ? String(rows[i][idColIdx] || '').trim() : '';
     if (existingId && existingId === taskId) {
       sheet.getRange(i + 1, 1, 1, colHeaders.length).setValues([rowValues]);
-      return { taskId: taskId };
+      return { taskId: taskId, attachments: mergedAttachments };
     }
   }
   sheet.appendRow(rowValues);
-  return { taskId: taskId };
+  return { taskId: taskId, attachments: mergedAttachments };
 }
 
 function deleteTaskOnSheet_(sheet, targetId, date, subject) {
@@ -526,6 +584,8 @@ function readTasksFromSheet_(sheet, deletedSet) {
     var rawTaskId = String(obj.taskId || obj.id || ('task_' + dateVal + '_' + subjectVal)).trim();
     if (!rawTaskId || deletedSet[rawTaskId.toLowerCase()]) continue;
 
+    var taskAtts = parseAttachmentsRaw_(obj.attachmentsJson || obj.attachments);
+
     out.push({
       taskId: rawTaskId,
       date: dateVal,
@@ -534,6 +594,7 @@ function readTasksFromSheet_(sheet, deletedSet) {
       focusContent: String(obj.focusContent || obj.description || ''),
       deadline: String(obj.deadline || ''),
       suggestedMindmap: obj.suggestedMindmap ? String(obj.suggestedMindmap) : '[]',
+      attachments: taskAtts,
       updatedAt: String(obj.updatedAt || ''),
     });
   }
@@ -574,6 +635,21 @@ function getOrCreateSubFolder_(parent, name) {
   return parent.createFolder(name);
 }
 
+function saveGuideMediaToDrive_(dateStr, subject, prefixTag, fileName, mimeType, fileBase64) {
+  var rootIt = DriveApp.getFoldersByName(DRIVE_ROOT_FOLDER_NAME);
+  var root = rootIt.hasNext() ? rootIt.next() : DriveApp.createFolder(DRIVE_ROOT_FOLDER_NAME);
+  var guideFolder = getOrCreateSubFolder_(root, 'TaiLieu_HuongDan');
+  var dateFolder = getOrCreateSubFolder_(guideFolder, dateStr || 'Khac');
+  var subjectFolder = getOrCreateSubFolder_(dateFolder, subject || 'Chung');
+
+  var decoded = Utilities.base64Decode(fileBase64);
+  var safeName = (prefixTag ? prefixTag + '_' : '') + (fileName || ('tailieu_' + Date.now()));
+  var blob = Utilities.newBlob(decoded, mimeType || 'application/octet-stream', safeName);
+  var file = subjectFolder.createFile(blob);
+  file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
+  return 'https://drive.google.com/file/d/' + file.getId() + '/view';
+}
+
 function saveMediaToDrive_(dateStr, subject, studentId, fileName, mimeType, fileBase64) {
   var rootIt = DriveApp.getFoldersByName(DRIVE_ROOT_FOLDER_NAME);
   var root = rootIt.hasNext() ? rootIt.next() : DriveApp.createFolder(DRIVE_ROOT_FOLDER_NAME);
@@ -588,11 +664,94 @@ function saveMediaToDrive_(dateStr, subject, studentId, fileName, mimeType, file
   return 'https://drive.google.com/file/d/' + file.getId() + '/view';
 }
 
+function sanitizeAttachmentItem_(item) {
+  if (!item || typeof item !== 'object') return null;
+  var urlStr = String(item.url || item.driveFileUrl || item.fileUrl || '').trim();
+  // Tuyet doi khong ghi chuoi Base64 hoac data: URL vao o Google Sheets
+  if (urlStr.indexOf('data:') === 0) {
+    urlStr = '';
+  }
+  var fileName = String(item.fileName || item.name || '').trim();
+  if (!fileName && !urlStr) return null;
+  return {
+    fileId: String(item.fileId || item.id || ('att_' + Date.now() + '_' + Math.floor(Math.random() * 1000))).trim(),
+    fileName: fileName || 'tep_dinh_kem',
+    mimeType: String(item.mimeType || 'application/octet-stream').trim(),
+    fileSize: Number(item.fileSize || 0),
+    url: urlStr,
+    fileHash: String(item.fileHash || '').trim(),
+    mediaHash: String(item.mediaHash || '').trim(),
+    imageFingerprint: String(item.imageFingerprint || '').trim(),
+    uploadedAt: String(item.uploadedAt || ''),
+  };
+}
+
+function parseAttachmentsRaw_(raw) {
+  if (!raw) return [];
+  var parsed = parseMindmapRaw_(raw);
+  if (!parsed || Object.prototype.toString.call(parsed) !== '[object Array]') return [];
+  var out = [];
+  for (var i = 0; i < parsed.length; i++) {
+    var clean = sanitizeAttachmentItem_(parsed[i]);
+    if (clean) out.push(clean);
+  }
+  return out;
+}
+
+function processFilesToUploadAndMerge_(rawExisting, filesToUpload, category, dateStr, subject, ownerTag) {
+  var baseList = parseAttachmentsRaw_(rawExisting);
+  var byId = {};
+  var ordered = [];
+  for (var i = 0; i < baseList.length; i++) {
+    byId[baseList[i].fileId] = baseList[i];
+    ordered.push(baseList[i]);
+  }
+
+  var uploadArr = Object.prototype.toString.call(filesToUpload) === '[object Array]' ? filesToUpload : [];
+  for (var j = 0; j < uploadArr.length; j++) {
+    var f = uploadArr[j];
+    if (!f || !f.fileBase64) continue;
+    var fId = String(f.fileId || ('att_' + Date.now() + '_' + j)).trim();
+    var fName = String(f.fileName || ('file_' + Date.now())).trim();
+    var fMime = String(f.mimeType || 'application/octet-stream').trim();
+    var driveUrl = category === 'guide'
+      ? saveGuideMediaToDrive_(dateStr, subject, ownerTag || 'HuongDan', fName, fMime, String(f.fileBase64))
+      : saveMediaToDrive_(dateStr, subject, ownerTag || '', fName, fMime, String(f.fileBase64));
+    var updatedItem = sanitizeAttachmentItem_({
+      fileId: fId,
+      fileName: fName,
+      mimeType: fMime,
+      fileSize: Number(f.fileSize || 0),
+      url: driveUrl,
+      fileHash: f.fileHash || '',
+      mediaHash: f.mediaHash || '',
+      imageFingerprint: f.imageFingerprint || '',
+      uploadedAt: f.uploadedAt || new Date().toISOString(),
+    });
+    if (!updatedItem) continue;
+    if (byId[fId]) {
+      for (var k = 0; k < ordered.length; k++) {
+        if (ordered[k].fileId === fId) {
+          ordered[k] = updatedItem;
+          break;
+        }
+      }
+      byId[fId] = updatedItem;
+    } else {
+      byId[fId] = updatedItem;
+      ordered.push(updatedItem);
+    }
+  }
+  return ordered;
+}
+
 function getSubmissionHeaders_() {
   return [
     'submissionId', 'taskId', 'date', 'subject', 'studentId', 'studentCode', 'studentName',
-    'type', 'mindmapJson', 'mindmapBranches', 'keywords', 'mediaUrl', 'driveFileUrl', 'fileName', 'mimeType',
+    'type', 'mindmapJson', 'mindmapBranches', 'keywords', 'attachmentsJson',
+    'mediaUrl', 'driveFileUrl', 'fileName', 'mimeType',
     'fileSize', 'fileHash', 'mediaHash', 'imageFingerprint', 'videoLink', 'durationSec', 'submittedAt',
+    'reviewStatus', 'reviewNote', 'reviewedBy', 'reviewedAt',
   ];
 }
 
@@ -644,7 +803,18 @@ function normalizeMindmapStringFromCandidates_(candidates) {
   return '[]';
 }
 
-function inferSubmissionType_(rawType, mimeType, fileName, mediaUrl, videoLink, mindmapRaw) {
+function isDocumentAttachment_(mime, fname) {
+  return (
+    /\.(doc|docx|xls|xlsx|pdf|csv|txt|ppt|pptx)$/i.test(fname) ||
+    mime.indexOf('wordprocessingml') !== -1 ||
+    mime.indexOf('msword') !== -1 ||
+    mime.indexOf('spreadsheetml') !== -1 ||
+    mime.indexOf('ms-excel') !== -1 ||
+    mime.indexOf('pdf') !== -1
+  );
+}
+
+function inferSubmissionType_(rawType, mimeType, fileName, mediaUrl, videoLink, mindmapRaw, attachments) {
   var t = String(rawType || '').trim().toLowerCase();
   var mime = String(mimeType || '').trim().toLowerCase();
   var fname = String(fileName || '').trim().toLowerCase();
@@ -652,13 +822,29 @@ function inferSubmissionType_(rawType, mimeType, fileName, mediaUrl, videoLink, 
   var vlink = String(videoLink || '').trim();
   var parsedMindmap = parseMindmapRaw_(mindmapRaw);
   var hasMindmap = isNonEmptyMindmapValue_(parsedMindmap);
-  var hasAnyMediaRef = Boolean(url || vlink || mime || fname);
+  var attArr = Object.prototype.toString.call(attachments) === '[object Array]' ? attachments : [];
+  var hasAnyMediaRef = Boolean(url || vlink || mime || fname || attArr.length > 0);
 
+  if (t === 'file' && hasAnyMediaRef) {
+    return 'file';
+  }
   if (t === 'mindmap' && (hasMindmap || !hasAnyMediaRef)) {
     return 'mindmap';
   }
   if ((t === 'image' || t === 'audio' || t === 'video') && (hasAnyMediaRef || !hasMindmap)) {
     return t;
+  }
+  if (attArr.length > 1) {
+    return 'file';
+  }
+  if (attArr.length === 1) {
+    var firstAtt = attArr[0] || {};
+    var aMime = String(firstAtt.mimeType || '').toLowerCase();
+    var aName = String(firstAtt.fileName || '').toLowerCase();
+    if (isDocumentAttachment_(aMime, aName)) return 'file';
+  }
+  if (isDocumentAttachment_(mime, fname)) {
+    return 'file';
   }
   if (hasMindmap && !hasAnyMediaRef) {
     return 'mindmap';
@@ -691,20 +877,44 @@ function saveSubmission_(body) {
 
   var submissionId = String(body.submissionId || ('sub_' + Date.now())).trim();
   var dateNormalized = normalizeDateStr_(body.date);
+  var subjectStr = String(body.subject || '').trim();
   var mediaUrl = String(body.mediaUrl || body.driveFileUrl || body.videoLink || '').trim();
+  if (mediaUrl.indexOf('data:') === 0) mediaUrl = '';
   var studentCode = String(body.studentCode || body.studentId || '').trim();
   var studentId = String(body.studentId || studentCode || '').trim();
+  var ownerTag = studentId || String(body.studentName || '');
 
   if (body.fileBase64) {
     mediaUrl = saveMediaToDrive_(
       dateNormalized,
-      String(body.subject || ''),
-      studentId || String(body.studentName || ''),
+      subjectStr,
+      ownerTag,
       String(body.fileName || ''),
       String(body.mimeType || ''),
       String(body.fileBase64)
     );
   }
+
+  var mergedAttachments = processFilesToUploadAndMerge_(
+    body.attachments !== undefined ? body.attachments : body.attachmentsJson,
+    body.filesToUpload,
+    'submission',
+    dateNormalized,
+    subjectStr,
+    ownerTag
+  );
+
+  var firstAtt = mergedAttachments.length > 0 ? mergedAttachments[0] : null;
+  if (!mediaUrl && firstAtt && firstAtt.url) {
+    mediaUrl = firstAtt.url;
+  }
+
+  var finalFileName = String(body.fileName || (firstAtt ? firstAtt.fileName : '') || '');
+  var finalMimeType = String(body.mimeType || (firstAtt ? firstAtt.mimeType : '') || '');
+  var finalFileSize = Number(body.fileSize || (firstAtt ? firstAtt.fileSize : 0) || 0);
+  var finalFileHash = String(body.fileHash || (firstAtt ? firstAtt.fileHash : '') || '');
+  var finalMediaHash = String(body.mediaHash || (firstAtt ? firstAtt.mediaHash : '') || '');
+  var finalImgFp = String(body.imageFingerprint || (firstAtt ? firstAtt.imageFingerprint : '') || '');
 
   var mindmapStr = normalizeMindmapStringFromCandidates_([
     body.mindmapJson,
@@ -716,18 +926,19 @@ function saveSubmission_(body) {
   ]);
   var finalType = inferSubmissionType_(
     body.type,
-    body.mimeType,
-    body.fileName,
+    finalMimeType,
+    finalFileName,
     mediaUrl,
     body.videoLink,
-    mindmapStr
+    mindmapStr,
+    mergedAttachments
   );
 
   var recordMap = {
     submissionId: submissionId,
     taskId: String(body.taskId || '').trim(),
     date: "'" + dateNormalized,
-    subject: String(body.subject || '').trim(),
+    subject: subjectStr,
     studentId: studentId,
     studentCode: studentCode,
     studentName: String(body.studentName || '').trim(),
@@ -735,17 +946,22 @@ function saveSubmission_(body) {
     mindmapBranches: mindmapStr,
     mindmapJson: mindmapStr,
     keywords: String(body.keywords || ''),
+    attachmentsJson: JSON.stringify(mergedAttachments),
     mediaUrl: mediaUrl,
     driveFileUrl: mediaUrl,
-    fileName: String(body.fileName || ''),
-    mimeType: String(body.mimeType || ''),
-    fileSize: Number(body.fileSize || 0),
-    fileHash: String(body.fileHash || ''),
-    mediaHash: String(body.mediaHash || ''),
-    imageFingerprint: String(body.imageFingerprint || ''),
+    fileName: finalFileName,
+    mimeType: finalMimeType,
+    fileSize: finalFileSize,
+    fileHash: finalFileHash,
+    mediaHash: finalMediaHash,
+    imageFingerprint: finalImgFp,
     videoLink: String(body.videoLink || ''),
     durationSec: Number(body.durationSec || 0),
     submittedAt: String(body.submittedAt || new Date().toISOString()),
+    reviewStatus: String(body.reviewStatus || 'unreviewed'),
+    reviewNote: String(body.reviewNote || ''),
+    reviewedBy: String(body.reviewedBy || ''),
+    reviewedAt: String(body.reviewedAt || ''),
   };
 
   var rowValues = colHeaders.map(function (h) {
@@ -758,13 +974,60 @@ function saveSubmission_(body) {
     for (var i = 1; i < rows.length; i++) {
       if (String(rows[i][idColIdx]).trim() === submissionId) {
         sheet.getRange(i + 1, 1, 1, colHeaders.length).setValues([rowValues]);
-        return { submissionId: submissionId, mediaUrl: mediaUrl, mindmapJson: mindmapStr };
+        return { submissionId: submissionId, mediaUrl: mediaUrl, mindmapJson: mindmapStr, attachments: mergedAttachments };
       }
     }
   }
 
   sheet.appendRow(rowValues);
-  return { submissionId: submissionId, mediaUrl: mediaUrl, mindmapJson: mindmapStr };
+  return { submissionId: submissionId, mediaUrl: mediaUrl, mindmapJson: mindmapStr, attachments: mergedAttachments };
+}
+
+function reviewSubmission_(body) {
+  var submissionId = String(body.submissionId || '').trim();
+  if (!submissionId) {
+    return { ok: false, error: 'Thiếu submissionId để cập nhật kiểm soát bài nộp.' };
+  }
+  var reviewStatus = String(body.reviewStatus || 'checked').trim();
+  var reviewNote = String(body.reviewNote || '').trim();
+  var reviewedBy = String(body.reviewedBy || '').trim();
+  var reviewedAt = String(body.reviewedAt || new Date().toISOString()).trim();
+
+  var headers = getSubmissionHeaders_();
+  var sheet = getOrCreateSheet_(SHEET_SUBMISSIONS, headers);
+  var data = sheet.getDataRange().getValues();
+  var colHeaders = data[0].map(function (h) { return String(h).trim(); });
+  var idCol = colHeaders.indexOf('submissionId');
+  var statusCol = colHeaders.indexOf('reviewStatus');
+  var noteCol = colHeaders.indexOf('reviewNote');
+  var byCol = colHeaders.indexOf('reviewedBy');
+  var atCol = colHeaders.indexOf('reviewedAt');
+
+  for (var i = 1; i < data.length; i++) {
+    if (idCol >= 0 && String(data[i][idCol]).trim() === submissionId) {
+      if (statusCol >= 0) sheet.getRange(i + 1, statusCol + 1).setValue(reviewStatus);
+      if (noteCol >= 0) sheet.getRange(i + 1, noteCol + 1).setValue(reviewNote);
+      if (byCol >= 0) sheet.getRange(i + 1, byCol + 1).setValue(reviewedBy);
+      if (atCol >= 0) sheet.getRange(i + 1, atCol + 1).setValue(reviewedAt);
+      return {
+        ok: true,
+        submissionId: submissionId,
+        reviewStatus: reviewStatus,
+        reviewNote: reviewNote,
+        reviewedBy: reviewedBy,
+        reviewedAt: reviewedAt,
+      };
+    }
+  }
+  return {
+    ok: false,
+    submissionId: submissionId,
+    reviewStatus: reviewStatus,
+    reviewNote: reviewNote,
+    reviewedBy: reviewedBy,
+    reviewedAt: reviewedAt,
+    error: 'Không tìm thấy bài nộp trong trang tính BaiNop: ' + submissionId,
+  };
 }
 
 function pickColValue_(obj, objLower, keys) {
@@ -838,6 +1101,22 @@ function readSubmissionsFromSheet_(sheet, sheetTag) {
       pickColValue_(obj, objLower, ['mindmapData']),
       pickColValue_(obj, objLower, ['soDoTuDuy']),
     ]);
+    var rawAtt = pickColValue_(obj, objLower, ['attachmentsJson', 'attachments']);
+    var attachmentsArr = parseAttachmentsRaw_(rawAtt);
+    var firstAttRead = attachmentsArr.length > 0 ? attachmentsArr[0] : null;
+    if (!mediaUrlVal && firstAttRead && firstAttRead.url) {
+      mediaUrlVal = firstAttRead.url;
+    }
+    if (!driveFileUrlVal && mediaUrlVal) {
+      driveFileUrlVal = mediaUrlVal;
+    }
+    if (!fileNameVal && firstAttRead && firstAttRead.fileName) {
+      fileNameVal = firstAttRead.fileName;
+    }
+    if (!mimeTypeVal && firstAttRead && firstAttRead.mimeType) {
+      mimeTypeVal = firstAttRead.mimeType;
+    }
+
     var rawTypeVal = pickColValue_(obj, objLower, ['type', 'loai', 'format']);
 
     var finalType = inferSubmissionType_(
@@ -846,7 +1125,8 @@ function readSubmissionsFromSheet_(sheet, sheetTag) {
       fileNameVal,
       mediaUrlVal || driveFileUrlVal,
       videoLinkVal,
-      mindmapStr
+      mindmapStr,
+      attachmentsArr
     );
 
     out.push({
@@ -861,17 +1141,22 @@ function readSubmissionsFromSheet_(sheet, sheetTag) {
       mindmapJson: mindmapStr,
       mindmapBranches: mindmapStr,
       keywords: String(pickColValue_(obj, objLower, ['keywords', 'tuKhoa', 'yChinh']) || ''),
+      attachments: attachmentsArr,
       mediaUrl: mediaUrlVal || driveFileUrlVal,
       driveFileUrl: driveFileUrlVal,
       fileName: fileNameVal,
       mimeType: mimeTypeVal,
-      fileSize: Number(pickColValue_(obj, objLower, ['fileSize']) || 0),
-      fileHash: String(pickColValue_(obj, objLower, ['fileHash']) || ''),
-      mediaHash: String(pickColValue_(obj, objLower, ['mediaHash']) || ''),
-      imageFingerprint: String(pickColValue_(obj, objLower, ['imageFingerprint']) || ''),
+      fileSize: Number(pickColValue_(obj, objLower, ['fileSize']) || (firstAttRead ? firstAttRead.fileSize : 0) || 0),
+      fileHash: String(pickColValue_(obj, objLower, ['fileHash']) || (firstAttRead ? firstAttRead.fileHash : '') || ''),
+      mediaHash: String(pickColValue_(obj, objLower, ['mediaHash']) || (firstAttRead ? firstAttRead.mediaHash : '') || ''),
+      imageFingerprint: String(pickColValue_(obj, objLower, ['imageFingerprint']) || (firstAttRead ? firstAttRead.imageFingerprint : '') || ''),
       videoLink: videoLinkVal,
       durationSec: Number(pickColValue_(obj, objLower, ['durationSec']) || 0),
       submittedAt: submittedAtStr,
+      reviewStatus: String(pickColValue_(obj, objLower, ['reviewStatus']) || 'unreviewed'),
+      reviewNote: String(pickColValue_(obj, objLower, ['reviewNote']) || ''),
+      reviewedBy: String(pickColValue_(obj, objLower, ['reviewedBy']) || ''),
+      reviewedAt: String(pickColValue_(obj, objLower, ['reviewedAt']) || ''),
     });
   }
   return out;
@@ -902,7 +1187,7 @@ function readSubmissions_() {
 function getClassLogHeaders_() {
   return [
     'logId', 'date', 'subject', 'lessonTitle', 'taughtSection',
-    'progressStatus', 'note', 'recordedBy', 'updatedAt',
+    'progressStatus', 'note', 'attachmentsJson', 'recordedBy', 'updatedAt',
   ];
 }
 
@@ -926,6 +1211,15 @@ function saveClassLog_(log) {
     ? String(log.taughtSection || '')
     : String(log.section || '');
 
+  var mergedAttachments = processFilesToUploadAndMerge_(
+    log.attachments !== undefined ? log.attachments : log.attachmentsJson,
+    log.filesToUpload,
+    'guide',
+    dateNormalized,
+    subjectStr,
+    'CanBo_TienDo'
+  );
+
   var recordMap = {
     logId: logId,
     date: "'" + dateNormalized,
@@ -935,6 +1229,7 @@ function saveClassLog_(log) {
     progressStatus: String(log.progressStatus || 'completed'),
     note: noteVal,
     progressNote: noteVal,
+    attachmentsJson: JSON.stringify(mergedAttachments),
     recordedBy: recordedByVal,
     recorderName: recordedByVal,
     updatedAt: String(log.updatedAt || new Date().toISOString()),
@@ -959,12 +1254,12 @@ function saveClassLog_(log) {
       String(rows[i][subjectColIdx]).trim().toLowerCase() === subjectStr.toLowerCase();
     if (matchById || matchComposite) {
       sheet.getRange(i + 1, 1, 1, colHeaders.length).setValues([rowValues]);
-      return { logId: logId };
+      return { logId: logId, attachments: mergedAttachments };
     }
   }
 
   sheet.appendRow(rowValues);
-  return { logId: logId };
+  return { logId: logId, attachments: mergedAttachments };
 }
 
 function deleteClassLog_(logId, date, subject) {
@@ -1016,6 +1311,7 @@ function readClassLogsFromSheet_(sheet) {
       taughtSection: String(obj.taughtSection || obj.section || ''),
       progressStatus: String(obj.progressStatus || 'completed'),
       note: String(obj.note !== undefined && obj.note !== '' ? obj.note : (obj.progressNote || '')),
+      attachments: parseAttachmentsRaw_(obj.attachmentsJson || obj.attachments),
       recordedBy: String(obj.recordedBy !== undefined && obj.recordedBy !== '' ? obj.recordedBy : (obj.recorderName || '')),
       updatedAt: String(obj.updatedAt || ''),
     });

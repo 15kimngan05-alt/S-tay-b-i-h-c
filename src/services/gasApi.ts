@@ -5,6 +5,7 @@ import {
 } from '../data/defaultStudents';
 import {
   AppDataState,
+  AttachmentFile,
   ClassLessonLog,
   LessonProgressStatus,
   MindmapBranch,
@@ -12,6 +13,7 @@ import {
   Student,
   StudyTask,
   Submission,
+  SubmissionReviewStatus,
   SubmissionType,
 } from '../types';
 import {
@@ -102,6 +104,80 @@ function normalizeDeletedIds(raw: unknown): string[] {
     }
   }
   return out.slice(-500);
+}
+
+export function sanitizeAttachmentItem(
+  raw: unknown,
+  preserveLocalKey = true,
+): AttachmentFile | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  const rawUrl = String(obj.url ?? obj.driveFileUrl ?? obj.fileUrl ?? '').trim();
+  const safeUrl = rawUrl.startsWith('data:') ? undefined : rawUrl || undefined;
+  const fileName = String(obj.fileName ?? obj.name ?? '').trim();
+  const localPreviewKey =
+    preserveLocalKey && obj.localPreviewKey ? String(obj.localPreviewKey).trim() : undefined;
+  if (!fileName && !safeUrl && !localPreviewKey) return null;
+
+  const fileSize = Number(obj.fileSize ?? 0);
+  return {
+    fileId:
+      String(obj.fileId ?? obj.id ?? '').trim() ||
+      `att_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+    fileName: fileName || 'tep_dinh_kem',
+    mimeType: String(obj.mimeType ?? 'application/octet-stream').trim(),
+    fileSize: Number.isFinite(fileSize) && fileSize > 0 ? fileSize : 0,
+    url: safeUrl,
+    localPreviewKey,
+    fileHash: obj.fileHash ? String(obj.fileHash).trim() : undefined,
+    mediaHash: obj.mediaHash ? String(obj.mediaHash).trim() : undefined,
+    imageFingerprint: obj.imageFingerprint ? String(obj.imageFingerprint).trim() : undefined,
+    uploadedAt: obj.uploadedAt ? String(obj.uploadedAt).trim() : undefined,
+  };
+}
+
+export function normalizeAttachments(
+  raw: unknown,
+  preserveLocalKey = false,
+): AttachmentFile[] {
+  const parsed = safeParseJson<unknown>(raw, []);
+  if (!Array.isArray(parsed)) return [];
+  const seen = new Set<string>();
+  const out: AttachmentFile[] = [];
+  for (const item of parsed) {
+    const clean = sanitizeAttachmentItem(item, preserveLocalKey);
+    if (!clean || seen.has(clean.fileId)) continue;
+    seen.add(clean.fileId);
+    out.push(clean);
+  }
+  return out;
+}
+
+function mergeAttachmentLists(
+  primaryList?: AttachmentFile[],
+  secondaryList?: AttachmentFile[],
+): AttachmentFile[] {
+  const map = new Map<string, AttachmentFile>();
+  for (const att of secondaryList || []) {
+    map.set(att.fileId, att);
+  }
+  for (const att of primaryList || []) {
+    const prev = map.get(att.fileId);
+    if (!prev) {
+      map.set(att.fileId, att);
+    } else {
+      map.set(att.fileId, {
+        ...prev,
+        ...att,
+        url: att.url || prev.url,
+        localPreviewKey: att.localPreviewKey || prev.localPreviewKey,
+        fileHash: att.fileHash || prev.fileHash,
+        mediaHash: att.mediaHash || prev.mediaHash,
+        imageFingerprint: att.imageFingerprint || prev.imageFingerprint,
+      });
+    }
+  }
+  return Array.from(map.values());
 }
 
 export function normalizeStudentsList(raw: unknown): Student[] {
@@ -364,7 +440,7 @@ export function parseStudentsBulkInput(rawText: string): {
   return { students, detectedFormat: 'table' };
 }
 
-function normalizeTasks(raw: unknown): StudyTask[] {
+function normalizeTasks(raw: unknown, preserveLocalFields = false): StudyTask[] {
   const parsed = safeParseJson<unknown>(raw, []);
   if (!Array.isArray(parsed)) return [];
   return parsed
@@ -375,6 +451,10 @@ function normalizeTasks(raw: unknown): StudyTask[] {
       const subject = String(obj.subject || '').trim();
       if (!date || !subject) return null;
       const taskId = normalizeTaskId(obj.taskId ?? obj.id) || `task_${date}_${subject}`;
+      const attachments = normalizeAttachments(
+        obj.attachments ?? obj.attachmentsJson,
+        preserveLocalFields,
+      );
       return {
         taskId,
         date,
@@ -383,6 +463,7 @@ function normalizeTasks(raw: unknown): StudyTask[] {
         focusContent: String(obj.focusContent || obj.description || obj.focus || ''),
         deadline: obj.deadline ? String(obj.deadline) : '',
         suggestedMindmap: normalizeBranches(obj.suggestedMindmap ?? obj.mindmapBranches),
+        attachments: attachments.length > 0 ? attachments : undefined,
         updatedAt: String(obj.updatedAt || new Date().toISOString()),
       } as StudyTask;
     })
@@ -407,6 +488,17 @@ function pickSubmissionField(
   return undefined;
 }
 
+function isDocumentAttachmentRef(mime: string, fname: string): boolean {
+  return (
+    /\.(doc|docx|xls|xlsx|pdf|csv|txt|ppt|pptx)$/i.test(fname) ||
+    mime.includes('wordprocessingml') ||
+    mime.includes('msword') ||
+    mime.includes('spreadsheetml') ||
+    mime.includes('ms-excel') ||
+    mime.includes('pdf')
+  );
+}
+
 function inferNormalizedSubmissionType(
   rawType: unknown,
   mimeType: string | undefined,
@@ -414,17 +506,34 @@ function inferNormalizedSubmissionType(
   mediaUrl: string | undefined,
   videoLink: string | undefined,
   mindmapBranches: MindmapBranch[],
+  attachments?: AttachmentFile[],
 ): SubmissionType {
   const t = String(rawType || '').trim().toLowerCase();
   const mime = (mimeType || '').toLowerCase();
   const fname = (fileName || '').toLowerCase();
-  const hasAnyMediaRef = Boolean(mediaUrl || videoLink || mime || fname);
+  const attList = attachments || [];
+  const hasAnyMediaRef = Boolean(mediaUrl || videoLink || mime || fname || attList.length > 0);
 
+  if (t === 'file' && hasAnyMediaRef) {
+    return 'file';
+  }
   if (t === 'mindmap' && (mindmapBranches.length > 0 || !hasAnyMediaRef)) {
     return 'mindmap';
   }
   if ((t === 'image' || t === 'audio' || t === 'video') && (hasAnyMediaRef || mindmapBranches.length === 0)) {
     return t;
+  }
+  if (attList.length > 1) {
+    return 'file';
+  }
+  if (attList.length === 1) {
+    const first = attList[0];
+    if (isDocumentAttachmentRef((first.mimeType || '').toLowerCase(), (first.fileName || '').toLowerCase())) {
+      return 'file';
+    }
+  }
+  if (isDocumentAttachmentRef(mime, fname)) {
+    return 'file';
   }
   if (mindmapBranches.length > 0 && !hasAnyMediaRef) {
     return 'mindmap';
@@ -525,8 +634,16 @@ export function normalizeSubmissions(
       const mindmapBranches = resolvedMindmap.branches;
       const mindmapJson = resolvedMindmap.mindmapJson;
 
+      const attachments = normalizeAttachments(
+        pickSubmissionField(obj, objLower, ['attachmentsJson', 'attachments']),
+        preserveLocalFields,
+      );
+      const firstAtt = attachments[0];
+
       const driveFileUrlRaw = String(
-        pickSubmissionField(obj, objLower, ['driveFileUrl', 'driveUrl', 'fileUrl']) || '',
+        pickSubmissionField(obj, objLower, ['driveFileUrl', 'driveUrl', 'fileUrl']) ||
+          firstAtt?.url ||
+          '',
       ).trim();
       const mediaUrlRaw = String(
         pickSubmissionField(obj, objLower, [
@@ -535,18 +652,28 @@ export function normalizeSubmissions(
           'fileUrl',
           'driveUrl',
           'url',
-        ]) || '',
+        ]) ||
+          firstAtt?.url ||
+          '',
       ).trim();
-      const mediaUrl = mediaUrlRaw || driveFileUrlRaw || undefined;
-      const driveFileUrl = driveFileUrlRaw || mediaUrlRaw || undefined;
+      const mediaUrl = (mediaUrlRaw && !mediaUrlRaw.startsWith('data:') ? mediaUrlRaw : '') ||
+        (driveFileUrlRaw && !driveFileUrlRaw.startsWith('data:') ? driveFileUrlRaw : '') ||
+        undefined;
+      const driveFileUrl =
+        (driveFileUrlRaw && !driveFileUrlRaw.startsWith('data:') ? driveFileUrlRaw : '') ||
+        mediaUrl ||
+        undefined;
       const videoLink =
         String(pickSubmissionField(obj, objLower, ['videoLink', 'videoUrl']) || '').trim() ||
         undefined;
       const fileName =
-        String(pickSubmissionField(obj, objLower, ['fileName', 'tenTep']) || '').trim() ||
-        undefined;
+        String(
+          pickSubmissionField(obj, objLower, ['fileName', 'tenTep']) || firstAtt?.fileName || '',
+        ).trim() || undefined;
       const mimeType =
-        String(pickSubmissionField(obj, objLower, ['mimeType']) || '').trim() || undefined;
+        String(
+          pickSubmissionField(obj, objLower, ['mimeType']) || firstAtt?.mimeType || '',
+        ).trim() || undefined;
 
       const type = inferNormalizedSubmissionType(
         pickSubmissionField(obj, objLower, ['type', 'loai', 'format']),
@@ -555,13 +682,32 @@ export function normalizeSubmissions(
         mediaUrl,
         videoLink,
         mindmapBranches,
+        attachments,
       );
 
-      const parsedFileSize = Number(pickSubmissionField(obj, objLower, ['fileSize']));
+      const parsedFileSize = Number(
+        pickSubmissionField(obj, objLower, ['fileSize']) || firstAtt?.fileSize || 0,
+      );
       const parsedDuration = Number(pickSubmissionField(obj, objLower, ['durationSec']));
       const rawSync = String(obj.syncStatus || '').toLowerCase();
       const syncStatus: Submission['syncStatus'] =
         preserveLocalFields && (rawSync === 'pending' || rawSync === 'error') ? rawSync : 'synced';
+
+      const rawReviewStatus = String(
+        pickSubmissionField(obj, objLower, ['reviewStatus']) || 'unreviewed',
+      )
+        .trim()
+        .toLowerCase();
+      const reviewStatus: SubmissionReviewStatus =
+        rawReviewStatus === 'checked' || rawReviewStatus === 'resubmit_required'
+          ? rawReviewStatus
+          : 'unreviewed';
+      const reviewNote =
+        String(pickSubmissionField(obj, objLower, ['reviewNote']) || '').trim() || undefined;
+      const reviewedBy =
+        String(pickSubmissionField(obj, objLower, ['reviewedBy']) || '').trim() || undefined;
+      const reviewedAt =
+        String(pickSubmissionField(obj, objLower, ['reviewedAt']) || '').trim() || undefined;
 
       return {
         submissionId,
@@ -578,24 +724,38 @@ export function normalizeSubmissions(
         keywords: String(
           pickSubmissionField(obj, objLower, ['keywords', 'tuKhoa', 'yChinh']) || '',
         ),
+        attachments: attachments.length > 0 ? attachments : undefined,
         mediaUrl,
         driveFileUrl,
         localPreviewKey:
-          preserveLocalFields && obj.localPreviewKey ? String(obj.localPreviewKey) : undefined,
+          preserveLocalFields && obj.localPreviewKey
+            ? String(obj.localPreviewKey)
+            : firstAtt?.localPreviewKey,
         fileName,
         mimeType,
         fileSize: Number.isFinite(parsedFileSize) && parsedFileSize > 0 ? parsedFileSize : undefined,
         fileHash:
-          String(pickSubmissionField(obj, objLower, ['fileHash']) || '').trim() || undefined,
+          String(
+            pickSubmissionField(obj, objLower, ['fileHash']) || firstAtt?.fileHash || '',
+          ).trim() || undefined,
         mediaHash:
-          String(pickSubmissionField(obj, objLower, ['mediaHash']) || '').trim() || undefined,
+          String(
+            pickSubmissionField(obj, objLower, ['mediaHash']) || firstAtt?.mediaHash || '',
+          ).trim() || undefined,
         imageFingerprint:
-          String(pickSubmissionField(obj, objLower, ['imageFingerprint']) || '').trim() ||
-          undefined,
+          String(
+            pickSubmissionField(obj, objLower, ['imageFingerprint']) ||
+              firstAtt?.imageFingerprint ||
+              '',
+          ).trim() || undefined,
         videoLink,
         durationSec:
           Number.isFinite(parsedDuration) && parsedDuration > 0 ? parsedDuration : undefined,
         submittedAt,
+        reviewStatus,
+        reviewNote,
+        reviewedBy,
+        reviewedAt,
         syncStatus,
         syncError: preserveLocalFields && obj.syncError ? String(obj.syncError) : undefined,
       };
@@ -639,6 +799,10 @@ function normalizeClassLogs(raw: unknown, preserveLocalStatus = false): ClassLes
         preserveLocalStatus && (rawSync === 'pending' || rawSync === 'error')
           ? rawSync
           : 'synced';
+      const attachments = normalizeAttachments(
+        obj.attachments ?? obj.attachmentsJson,
+        preserveLocalStatus,
+      );
       return {
         logId,
         date,
@@ -649,6 +813,7 @@ function normalizeClassLogs(raw: unknown, preserveLocalStatus = false): ClassLes
         taughtSection: String(obj.taughtSection ?? obj.section ?? obj.part ?? '').trim(),
         progressStatus: normalizeProgressStatus(obj.progressStatus ?? obj.status),
         note: String(obj.note ?? obj.progressNote ?? '').trim(),
+        attachments: attachments.length > 0 ? attachments : undefined,
         recordedBy: String(obj.recordedBy ?? obj.recorderName ?? obj.author ?? '').trim(),
         updatedAt: String(obj.updatedAt || new Date().toISOString()),
         syncStatus,
@@ -735,7 +900,9 @@ export function loadLocalState(): AppDataState {
       const students =
         normalizedStudents.length > 0 ? normalizedStudents : createDefaultStudents();
       const deletedTaskIds = normalizeDeletedIds(parsed.deletedTaskIds);
-      const rawTasks = Array.isArray(parsed.tasks) ? normalizeTasks(parsed.tasks) : createSampleTasks();
+      const rawTasks = Array.isArray(parsed.tasks)
+        ? normalizeTasks(parsed.tasks, true)
+        : createSampleTasks();
       const tasks = filterTasksByDeleted(rawTasks, deletedTaskIds);
       const submissions = Array.isArray(parsed.submissions)
         ? normalizeSubmissions(parsed.submissions, true)
@@ -836,6 +1003,12 @@ export function deduplicateSubmissions(list: Submission[]): Submission[] {
     const mergedMindmapJson =
       primaryMindmap.branches.length > 0 ? primaryMindmap.mindmapJson : secondaryMindmap.mindmapJson;
 
+    const mergedAttachments = mergeAttachmentLists(primary.attachments, secondary.attachments);
+
+    const primaryRevAt = primary.reviewedAt ? new Date(primary.reviewedAt).getTime() : 0;
+    const secondaryRevAt = secondary.reviewedAt ? new Date(secondary.reviewedAt).getTime() : 0;
+    const reviewOwner = secondaryRevAt > primaryRevAt ? secondary : primary;
+
     byId.set(item.submissionId, {
       ...primary,
       studentId: primary.studentId || secondary.studentId,
@@ -844,16 +1017,37 @@ export function deduplicateSubmissions(list: Submission[]): Submission[] {
       mindmapBranches: mergedMindmapBranches,
       mindmapJson: mergedMindmapJson,
       keywords: primary.keywords || secondary.keywords,
-      mediaUrl: primary.mediaUrl || secondary.mediaUrl || primary.driveFileUrl || secondary.driveFileUrl,
-      driveFileUrl: primary.driveFileUrl || secondary.driveFileUrl || primary.mediaUrl || secondary.mediaUrl,
+      attachments: mergedAttachments.length > 0 ? mergedAttachments : undefined,
+      mediaUrl:
+        primary.mediaUrl ||
+        secondary.mediaUrl ||
+        primary.driveFileUrl ||
+        secondary.driveFileUrl ||
+        mergedAttachments[0]?.url,
+      driveFileUrl:
+        primary.driveFileUrl ||
+        secondary.driveFileUrl ||
+        primary.mediaUrl ||
+        secondary.mediaUrl ||
+        mergedAttachments[0]?.url,
       localPreviewKey: primary.localPreviewKey || secondary.localPreviewKey,
-      fileName: primary.fileName || secondary.fileName,
-      mimeType: primary.mimeType || secondary.mimeType,
-      fileSize: primary.fileSize || secondary.fileSize,
-      fileHash: primary.fileHash || secondary.fileHash,
-      mediaHash: primary.mediaHash || secondary.mediaHash,
-      imageFingerprint: primary.imageFingerprint || secondary.imageFingerprint,
+      fileName: primary.fileName || secondary.fileName || mergedAttachments[0]?.fileName,
+      mimeType: primary.mimeType || secondary.mimeType || mergedAttachments[0]?.mimeType,
+      fileSize: primary.fileSize || secondary.fileSize || mergedAttachments[0]?.fileSize,
+      fileHash: primary.fileHash || secondary.fileHash || mergedAttachments[0]?.fileHash,
+      mediaHash: primary.mediaHash || secondary.mediaHash || mergedAttachments[0]?.mediaHash,
+      imageFingerprint:
+        primary.imageFingerprint ||
+        secondary.imageFingerprint ||
+        mergedAttachments[0]?.imageFingerprint,
       videoLink: primary.videoLink || secondary.videoLink,
+      reviewStatus: reviewOwner.reviewStatus || primary.reviewStatus || secondary.reviewStatus,
+      reviewNote:
+        reviewOwner.reviewNote !== undefined
+          ? reviewOwner.reviewNote
+          : primary.reviewNote || secondary.reviewNote,
+      reviewedBy: reviewOwner.reviewedBy || primary.reviewedBy || secondary.reviewedBy,
+      reviewedAt: reviewOwner.reviewedAt || primary.reviewedAt || secondary.reviewedAt,
       syncStatus:
         existing.syncStatus === 'synced' || item.syncStatus === 'synced' ? 'synced' : primary.syncStatus,
     });
@@ -869,11 +1063,20 @@ export function deduplicateTasks(list: StudyTask[]): StudyTask[] {
     const cleanId = normalizeTaskId(t.taskId);
     if (!cleanId) continue;
     const key = cleanId.toLowerCase();
-    const normalizedTask: StudyTask = { ...t, taskId: cleanId };
     const existing = byId.get(key);
-    if (!existing || new Date(t.updatedAt).getTime() >= new Date(existing.updatedAt).getTime()) {
-      byId.set(key, normalizedTask);
+    if (!existing) {
+      byId.set(key, { ...t, taskId: cleanId });
+      continue;
     }
+    const preferNew = new Date(t.updatedAt).getTime() >= new Date(existing.updatedAt).getTime();
+    const primary = preferNew ? t : existing;
+    const secondary = preferNew ? existing : t;
+    const mergedAttachments = mergeAttachmentLists(primary.attachments, secondary.attachments);
+    byId.set(key, {
+      ...primary,
+      taskId: cleanId,
+      attachments: mergedAttachments.length > 0 ? mergedAttachments : undefined,
+    });
   }
   return Array.from(byId.values());
 }
@@ -892,11 +1095,13 @@ export function deduplicateClassLogs(list: ClassLessonLog[]): ClassLessonLog[] {
       new Date(item.updatedAt).getTime() >= new Date(existing.updatedAt).getTime();
     const primary = preferItem ? item : existing;
     const secondary = preferItem ? existing : item;
+    const mergedAttachments = mergeAttachmentLists(primary.attachments, secondary.attachments);
     byId.set(item.logId, {
       ...primary,
       lessonTitle: primary.lessonTitle || secondary.lessonTitle,
       taughtSection: primary.taughtSection || secondary.taughtSection,
       note: primary.note || secondary.note,
+      attachments: mergedAttachments.length > 0 ? mergedAttachments : undefined,
       recordedBy: primary.recordedBy || secondary.recordedBy,
       syncStatus:
         existing.syncStatus === 'synced' || item.syncStatus === 'synced' ? 'synced' : primary.syncStatus,
@@ -986,12 +1191,110 @@ export async function saveStudentsWithSync(
   return { nextState, synced, error };
 }
 
+function stripLocalPreviewKeys(list?: AttachmentFile[]): Omit<AttachmentFile, 'localPreviewKey'>[] {
+  return (list || []).map(({ localPreviewKey: _omit, ...rest }) => rest);
+}
+
+async function hydrateAndUploadPendingAttachments(
+  attachments: AttachmentFile[] | undefined,
+  context: {
+    category: 'guide' | 'submission';
+    date: string;
+    subject: string;
+    ownerTag?: string;
+  },
+): Promise<{
+  attachments: AttachmentFile[];
+  allUploaded: boolean;
+  error?: string;
+}> {
+  const normalized = normalizeAttachments(attachments, true);
+  if (normalized.length === 0) {
+    return { attachments: [], allUploaded: true };
+  }
+
+  const isOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
+  if (!isOnline) {
+    return {
+      attachments: normalized,
+      allUploaded: normalized.every((a) => Boolean(a.url)),
+      error: 'Thiết bị đang ngoại tuyến',
+    };
+  }
+
+  const nextList: AttachmentFile[] = [];
+  let allUploaded = true;
+  let lastError: string | undefined;
+
+  for (const att of normalized) {
+    if (att.url && !att.url.startsWith('data:')) {
+      nextList.push(att);
+      continue;
+    }
+    if (!att.localPreviewKey) {
+      nextList.push(att);
+      allUploaded = false;
+      continue;
+    }
+
+    const media = await getLocalMediaBlob(att.localPreviewKey);
+    if (!media || !media.fileBase64) {
+      nextList.push(att);
+      allUploaded = false;
+      lastError = `Không tìm thấy dữ liệu cục bộ của tệp "${att.fileName}" để tải lên.`;
+      continue;
+    }
+
+    try {
+      const resp = await postGas({
+        action: 'uploadAttachment',
+        fileId: att.fileId,
+        category: context.category,
+        date: context.date,
+        subject: context.subject,
+        ownerTag: context.ownerTag || '',
+        fileName: media.fileName || att.fileName,
+        mimeType: media.mimeType || att.mimeType,
+        fileSize: media.fileSize || att.fileSize,
+        fileBase64: media.fileBase64,
+      });
+      const dataObj = (resp.data && typeof resp.data === 'object' ? resp.data : resp) as Record<
+        string,
+        unknown
+      >;
+      const uploadedUrl = String(dataObj.url || dataObj.driveFileUrl || '').trim();
+      if (!uploadedUrl) {
+        throw new Error(`Chưa nhận được liên kết Google Drive cho tệp "${att.fileName}".`);
+      }
+      nextList.push({
+        ...att,
+        url: uploadedUrl,
+      });
+    } catch (err) {
+      allUploaded = false;
+      lastError = err instanceof Error ? err.message : `Lỗi tải tệp "${att.fileName}"`;
+      nextList.push(att);
+    }
+  }
+
+  return { attachments: nextList, allUploaded, error: lastError };
+}
+
 export async function saveTaskWithSync(
   currentState: AppDataState,
   task: StudyTask,
 ): Promise<{ nextState: AppDataState; synced: boolean; error?: string }> {
   const cleanTaskId =
     normalizeTaskId(task.taskId) || `task_${task.date}_${Date.now().toString(36)}`;
+  const initialAttachments = normalizeAttachments(task.attachments, true);
+
+  const uploadRes = await hydrateAndUploadPendingAttachments(initialAttachments, {
+    category: 'guide',
+    date: task.date,
+    subject: task.subject.trim(),
+    ownerTag: 'GV_HuongDan',
+  });
+
   const cleanTask: StudyTask = {
     ...task,
     taskId: cleanTaskId,
@@ -999,6 +1302,7 @@ export async function saveTaskWithSync(
     lessonTitle: task.lessonTitle.trim(),
     focusContent: task.focusContent.trim(),
     deadline: task.deadline ? task.deadline.trim() : '',
+    attachments: uploadRes.attachments.length > 0 ? uploadRes.attachments : undefined,
     updatedAt: task.updatedAt || new Date().toISOString(),
   };
 
@@ -1013,13 +1317,14 @@ export async function saveTaskWithSync(
     ),
     cleanTask,
   ]);
-  const payload = {
+  const payloadForRemote = {
     action: 'saveTask',
     ...cleanTask,
+    attachments: stripLocalPreviewKeys(cleanTask.attachments),
   };
 
   let synced = false;
-  let error: string | undefined;
+  let error: string | undefined = uploadRes.error;
   let pendingQueue = currentState.pendingQueue.filter(
     (q) =>
       !(
@@ -1029,18 +1334,20 @@ export async function saveTaskWithSync(
   );
 
   if (typeof navigator === 'undefined' || navigator.onLine !== false) {
-    try {
-      await postGas(payload);
-      synced = true;
-      pendingQueue = pendingQueue.filter(
-        (q) =>
-          !(
-            q.action === 'saveTask' &&
-            normalizeTaskId(q.dedupeKey).toLowerCase() === cleanTaskId.toLowerCase()
-          ),
-      );
-    } catch (err) {
-      error = err instanceof Error ? err.message : 'Chưa kết nối được Google Apps Script';
+    if (uploadRes.allUploaded) {
+      try {
+        await postGas(payloadForRemote);
+        synced = true;
+        pendingQueue = pendingQueue.filter(
+          (q) =>
+            !(
+              q.action === 'saveTask' &&
+              normalizeTaskId(q.dedupeKey).toLowerCase() === cleanTaskId.toLowerCase()
+            ),
+        );
+      } catch (err) {
+        error = err instanceof Error ? err.message : 'Chưa kết nối được Google Apps Script';
+      }
     }
   } else {
     error = 'Đang ngoại tuyến, đã lưu bản nháp nhiệm vụ trên thiết bị';
@@ -1051,7 +1358,10 @@ export async function saveTaskWithSync(
       queueId: `q_task_${cleanTaskId}_${Date.now()}`,
       action: 'saveTask',
       dedupeKey: cleanTaskId,
-      payload,
+      payload: {
+        action: 'saveTask',
+        ...cleanTask,
+      },
       createdAt: new Date().toISOString(),
       attempts: 1,
       lastError: error,
@@ -1148,7 +1458,16 @@ export async function saveClassLogWithSync(
   currentState: AppDataState,
   log: ClassLessonLog,
 ): Promise<{ nextState: AppDataState; synced: boolean; error?: string }> {
-  const payload = {
+  const initialAttachments = normalizeAttachments(log.attachments, true);
+  const uploadRes = await hydrateAndUploadPendingAttachments(initialAttachments, {
+    category: 'guide',
+    date: log.date,
+    subject: log.subject,
+    ownerTag: 'CanBo_TienDo',
+  });
+
+  const cleanAttachments = uploadRes.attachments;
+  const payloadForRemote = {
     action: 'saveClassLog',
     logId: log.logId,
     date: log.date,
@@ -1157,25 +1476,28 @@ export async function saveClassLogWithSync(
     taughtSection: log.taughtSection,
     progressStatus: log.progressStatus,
     note: log.note,
+    attachments: stripLocalPreviewKeys(cleanAttachments),
     recordedBy: log.recordedBy,
     updatedAt: log.updatedAt,
   };
 
   let synced = false;
-  let error: string | undefined;
+  let error: string | undefined = uploadRes.error;
   let pendingQueue = currentState.pendingQueue.filter(
     (q) => !(q.action === 'deleteClassLog' && q.dedupeKey === log.logId),
   );
 
   if (typeof navigator === 'undefined' || navigator.onLine !== false) {
-    try {
-      await postGas(payload);
-      synced = true;
-      pendingQueue = pendingQueue.filter(
-        (q) => !(q.action === 'saveClassLog' && q.dedupeKey === log.logId),
-      );
-    } catch (err) {
-      error = err instanceof Error ? err.message : 'Chưa kết nối được Google Apps Script';
+    if (uploadRes.allUploaded) {
+      try {
+        await postGas(payloadForRemote);
+        synced = true;
+        pendingQueue = pendingQueue.filter(
+          (q) => !(q.action === 'saveClassLog' && q.dedupeKey === log.logId),
+        );
+      } catch (err) {
+        error = err instanceof Error ? err.message : 'Chưa kết nối được Google Apps Script';
+      }
     }
   } else {
     error = 'Đang ngoại tuyến, đã lưu tạm nhật ký lớp trên máy';
@@ -1186,7 +1508,10 @@ export async function saveClassLogWithSync(
       queueId: `q_log_${log.logId}_${Date.now()}`,
       action: 'saveClassLog',
       dedupeKey: log.logId,
-      payload,
+      payload: {
+        ...payloadForRemote,
+        attachments: cleanAttachments,
+      },
       createdAt: new Date().toISOString(),
       attempts: 1,
       lastError: error,
@@ -1195,6 +1520,7 @@ export async function saveClassLogWithSync(
 
   const finalLog: ClassLessonLog = {
     ...log,
+    attachments: cleanAttachments.length > 0 ? cleanAttachments : undefined,
     syncStatus: synced ? 'synced' : 'pending',
     syncError: error,
   };
@@ -1278,6 +1604,35 @@ export async function submitWorkWithSync(
     await saveLocalMediaBlob(localMediaKey, media);
   }
 
+  let initialAttachments = normalizeAttachments(submission.attachments, true);
+  if (media && initialAttachments.length === 0) {
+    initialAttachments = [
+      {
+        fileId: `att_${submission.submissionId}`,
+        fileName: media.fileName || submission.fileName || 'tep_bai_lam',
+        mimeType: media.mimeType || submission.mimeType || 'application/octet-stream',
+        fileSize: media.fileSize || submission.fileSize || 0,
+        localPreviewKey: localMediaKey,
+        fileHash: media.fileHash || submission.fileHash,
+        mediaHash: media.mediaHash || submission.mediaHash,
+        imageFingerprint: media.imageFingerprint || submission.imageFingerprint,
+        uploadedAt: submission.submittedAt,
+      },
+    ];
+  }
+
+  const uploadRes = await hydrateAndUploadPendingAttachments(initialAttachments, {
+    category: 'submission',
+    date: submission.date,
+    subject: submission.subject,
+    ownerTag: submission.studentCode || submission.studentId || submission.studentName,
+  });
+
+  const resolvedAttachments = uploadRes.attachments;
+  const primaryAtt = resolvedAttachments[0];
+  const primaryRemoteUrl =
+    primaryAtt?.url || submission.mediaUrl || submission.driveFileUrl || undefined;
+
   const resolvedMindmap = resolveSubmissionMindmap(
     submission as unknown as Record<string, unknown>,
   );
@@ -1286,15 +1641,21 @@ export async function submitWorkWithSync(
     studentCode: submission.studentCode || submission.studentId,
     mindmapBranches: resolvedMindmap.branches,
     mindmapJson: resolvedMindmap.mindmapJson,
+    attachments: resolvedAttachments.length > 0 ? resolvedAttachments : undefined,
+    mediaUrl: primaryRemoteUrl,
+    driveFileUrl: primaryRemoteUrl,
+    fileName: submission.fileName || media?.fileName || primaryAtt?.fileName,
+    mimeType: submission.mimeType || media?.mimeType || primaryAtt?.mimeType,
+    fileSize: media?.fileSize ?? submission.fileSize ?? primaryAtt?.fileSize,
+    fileHash: media?.fileHash ?? submission.fileHash ?? primaryAtt?.fileHash,
+    mediaHash: media?.mediaHash ?? submission.mediaHash ?? primaryAtt?.mediaHash,
+    imageFingerprint:
+      media?.imageFingerprint ?? submission.imageFingerprint ?? primaryAtt?.imageFingerprint,
   };
 
   const optimisticSub: Submission = {
     ...normalizedSubmission,
-    localPreviewKey: localMediaKey,
-    fileSize: media?.fileSize ?? normalizedSubmission.fileSize,
-    fileHash: media?.fileHash ?? normalizedSubmission.fileHash,
-    mediaHash: media?.mediaHash ?? normalizedSubmission.mediaHash,
-    imageFingerprint: media?.imageFingerprint ?? normalizedSubmission.imageFingerprint,
+    localPreviewKey: localMediaKey || primaryAtt?.localPreviewKey,
     syncStatus: 'pending',
   };
 
@@ -1325,54 +1686,69 @@ export async function submitWorkWithSync(
     mindmapBranches: normalizedSubmission.mindmapBranches,
     mindmapJson: normalizedSubmission.mindmapJson,
     keywords: normalizedSubmission.keywords,
-    driveFileUrl: normalizedSubmission.driveFileUrl || normalizedSubmission.mediaUrl || '',
-    fileSize: media?.fileSize ?? normalizedSubmission.fileSize ?? 0,
-    fileHash: media?.fileHash ?? normalizedSubmission.fileHash ?? '',
-    mediaHash: media?.mediaHash ?? normalizedSubmission.mediaHash ?? '',
-    imageFingerprint: media?.imageFingerprint ?? normalizedSubmission.imageFingerprint ?? '',
+    attachments: stripLocalPreviewKeys(resolvedAttachments),
+    mediaUrl: primaryRemoteUrl || '',
+    driveFileUrl: primaryRemoteUrl || '',
+    fileName: normalizedSubmission.fileName || '',
+    mimeType: normalizedSubmission.mimeType || '',
+    fileSize: normalizedSubmission.fileSize ?? 0,
+    fileHash: normalizedSubmission.fileHash ?? '',
+    mediaHash: normalizedSubmission.mediaHash ?? '',
+    imageFingerprint: normalizedSubmission.imageFingerprint ?? '',
     videoLink: normalizedSubmission.videoLink || '',
     durationSec: normalizedSubmission.durationSec || 0,
     submittedAt: normalizedSubmission.submittedAt,
-    ...(media
-      ? {
-          fileBase64: media.fileBase64,
-          mimeType: media.mimeType,
-          fileName: media.fileName,
-        }
-      : {}),
+    reviewStatus: normalizedSubmission.reviewStatus || 'unreviewed',
+    reviewNote: normalizedSubmission.reviewNote || '',
+    reviewedBy: normalizedSubmission.reviewedBy || '',
+    reviewedAt: normalizedSubmission.reviewedAt || '',
   };
 
   let synced = false;
-  let error: string | undefined;
-  let remoteMediaUrl = submission.mediaUrl;
+  let error: string | undefined = uploadRes.error;
+  let remoteMediaUrl = primaryRemoteUrl;
+  let finalAttachments = resolvedAttachments;
   let pendingQueue = currentState.pendingQueue;
 
   if (typeof navigator === 'undefined' || navigator.onLine !== false) {
-    try {
-      const resp = await postGas(postPayload);
-      synced = true;
-      const dataObj = (resp.data && typeof resp.data === 'object' ? resp.data : resp) as Record<string, unknown>;
-      if (dataObj.mediaUrl || dataObj.fileUrl || dataObj.url) {
-        remoteMediaUrl = String(dataObj.mediaUrl || dataObj.fileUrl || dataObj.url);
+    if (uploadRes.allUploaded) {
+      try {
+        const resp = await postGas(postPayload);
+        synced = true;
+        const dataObj = (resp.data && typeof resp.data === 'object' ? resp.data : resp) as Record<
+          string,
+          unknown
+        >;
+        if (dataObj.mediaUrl || dataObj.fileUrl || dataObj.url) {
+          remoteMediaUrl = String(dataObj.mediaUrl || dataObj.fileUrl || dataObj.url);
+        }
+        if (Array.isArray(dataObj.attachments)) {
+          finalAttachments = mergeAttachmentLists(
+            normalizeAttachments(dataObj.attachments, false),
+            resolvedAttachments,
+          );
+        }
+        pendingQueue = pendingQueue.filter(
+          (q) => !(q.action === 'submitWork' && q.dedupeKey === submission.submissionId),
+        );
+      } catch (err) {
+        error = err instanceof Error ? err.message : 'Chưa gửi được tới Google Apps Script';
       }
-      pendingQueue = pendingQueue.filter(
-        (q) => !(q.action === 'submitWork' && q.dedupeKey === submission.submissionId),
-      );
-    } catch (err) {
-      error = err instanceof Error ? err.message : 'Chưa gửi được tới Google Apps Script';
     }
   } else {
     error = 'Mất kết nối mạng, bài làm đã được lưu dự phòng trên máy';
   }
 
   if (!synced) {
-    // Strip large base64 from localStorage queue payload; keep media in IndexedDB under localMediaKey
-    const { fileBase64: _omitBase64, ...lightweightPayload } = postPayload;
+    // Never store Base64 in localStorage queue; blobs stay safely in IndexedDB under localPreviewKey
     pendingQueue = upsertPendingItem(pendingQueue, {
       queueId: `q_sub_${submission.submissionId}`,
       action: 'submitWork',
       dedupeKey: submission.submissionId,
-      payload: lightweightPayload,
+      payload: {
+        ...postPayload,
+        attachments: resolvedAttachments,
+      },
       localMediaKey,
       createdAt: new Date().toISOString(),
       attempts: 1,
@@ -1382,7 +1758,9 @@ export async function submitWorkWithSync(
 
   const finalSub: Submission = {
     ...optimisticSub,
+    attachments: finalAttachments.length > 0 ? finalAttachments : undefined,
     mediaUrl: remoteMediaUrl,
+    driveFileUrl: remoteMediaUrl,
     syncStatus: synced ? 'synced' : 'pending',
     syncError: error,
   };
@@ -1392,6 +1770,80 @@ export async function submitWorkWithSync(
     submissions: deduplicateSubmissions([finalSub, ...existingWithoutSameSlot]),
     pendingQueue,
     lastSyncedAt: synced ? new Date().toISOString() : currentState.lastSyncedAt,
+  };
+  saveLocalState(nextState);
+  return { nextState, synced, error };
+}
+
+export async function reviewSubmissionWithSync(
+  currentState: AppDataState,
+  params: {
+    submissionId: string;
+    reviewStatus: SubmissionReviewStatus;
+    reviewNote: string;
+    reviewedBy: string;
+  },
+): Promise<{ nextState: AppDataState; synced: boolean; error?: string }> {
+  const reviewedAt = new Date().toISOString();
+  const cleanNote = params.reviewNote.trim();
+  const cleanBy = params.reviewedBy.trim();
+
+  const updatedSubmissions = currentState.submissions.map((sub) =>
+    sub.submissionId === params.submissionId
+      ? {
+          ...sub,
+          reviewStatus: params.reviewStatus,
+          reviewNote: cleanNote,
+          reviewedBy: cleanBy,
+          reviewedAt,
+        }
+      : sub,
+  );
+
+  const payload = {
+    action: 'reviewSubmission',
+    submissionId: params.submissionId,
+    reviewStatus: params.reviewStatus,
+    reviewNote: cleanNote,
+    reviewedBy: cleanBy,
+    reviewedAt,
+  };
+
+  let synced = false;
+  let error: string | undefined;
+  let pendingQueue = currentState.pendingQueue;
+
+  if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+    try {
+      await postGas(payload);
+      synced = true;
+      pendingQueue = pendingQueue.filter(
+        (q) => !(q.action === 'reviewSubmission' && q.dedupeKey === params.submissionId),
+      );
+    } catch (err) {
+      error = err instanceof Error ? err.message : 'Chưa lưu được đánh giá lên Google Sheets';
+    }
+  } else {
+    error = 'Đang ngoại tuyến, đã lưu tạm đánh giá kiểm soát bài trên máy';
+  }
+
+  if (!synced) {
+    pendingQueue = upsertPendingItem(pendingQueue, {
+      queueId: `q_rev_${params.submissionId}`,
+      action: 'reviewSubmission',
+      dedupeKey: params.submissionId,
+      payload,
+      createdAt: reviewedAt,
+      attempts: 1,
+      lastError: error,
+    });
+  }
+
+  const nextState: AppDataState = {
+    ...currentState,
+    submissions: updatedSubmissions,
+    pendingQueue,
+    lastSyncedAt: synced ? reviewedAt : currentState.lastSyncedAt,
   };
   saveLocalState(nextState);
   return { nextState, synced, error };
@@ -1475,10 +1927,20 @@ export async function syncWithGoogleAppsScript(
 
     try {
       const payloadToSend: Record<string, unknown> = { ...item.payload };
-      if (item.action === 'submitWork') {
-        const resolvedQueued = resolveSubmissionMindmap(payloadToSend);
-        payloadToSend.mindmapBranches = resolvedQueued.branches;
-        payloadToSend.mindmapJson = resolvedQueued.mindmapJson;
+      if (item.action === 'saveTask') {
+        const queuedAtts = normalizeAttachments(payloadToSend.attachments, true);
+        if (queuedAtts.length > 0) {
+          const upRes = await hydrateAndUploadPendingAttachments(queuedAtts, {
+            category: 'guide',
+            date: String(payloadToSend.date || ''),
+            subject: String(payloadToSend.subject || ''),
+            ownerTag: 'GV_HuongDan',
+          });
+          if (!upRes.allUploaded) {
+            throw new Error(upRes.error || 'Chưa tải lên được toàn bộ tệp hướng dẫn.');
+          }
+          payloadToSend.attachments = stripLocalPreviewKeys(upRes.attachments);
+        }
       }
       if (item.action === 'saveClassLog') {
         if (payloadToSend.note === undefined && payloadToSend.progressNote !== undefined) {
@@ -1487,13 +1949,50 @@ export async function syncWithGoogleAppsScript(
         if (payloadToSend.recordedBy === undefined && payloadToSend.recorderName !== undefined) {
           payloadToSend.recordedBy = payloadToSend.recorderName;
         }
+        const queuedAtts = normalizeAttachments(payloadToSend.attachments, true);
+        if (queuedAtts.length > 0) {
+          const upRes = await hydrateAndUploadPendingAttachments(queuedAtts, {
+            category: 'guide',
+            date: String(payloadToSend.date || ''),
+            subject: String(payloadToSend.subject || ''),
+            ownerTag: 'CanBo_TienDo',
+          });
+          if (!upRes.allUploaded) {
+            throw new Error(upRes.error || 'Chưa tải lên được toàn bộ tệp tiến độ.');
+          }
+          payloadToSend.attachments = stripLocalPreviewKeys(upRes.attachments);
+        }
+      }
+      if (item.action === 'submitWork') {
+        const resolvedQueued = resolveSubmissionMindmap(payloadToSend);
+        payloadToSend.mindmapBranches = resolvedQueued.branches;
+        payloadToSend.mindmapJson = resolvedQueued.mindmapJson;
+        const queuedAtts = normalizeAttachments(payloadToSend.attachments, true);
+        if (queuedAtts.length > 0) {
+          const upRes = await hydrateAndUploadPendingAttachments(queuedAtts, {
+            category: 'submission',
+            date: String(payloadToSend.date || ''),
+            subject: String(payloadToSend.subject || ''),
+            ownerTag: String(
+              payloadToSend.studentCode || payloadToSend.studentId || payloadToSend.studentName || '',
+            ),
+          });
+          if (!upRes.allUploaded) {
+            throw new Error(upRes.error || 'Chưa tải lên được toàn bộ tệp bài làm.');
+          }
+          payloadToSend.attachments = stripLocalPreviewKeys(upRes.attachments);
+          if (!payloadToSend.mediaUrl && upRes.attachments[0]?.url) {
+            payloadToSend.mediaUrl = upRes.attachments[0].url;
+            payloadToSend.driveFileUrl = upRes.attachments[0].url;
+          }
+        }
       }
       if (item.action === 'deleteTask') {
         const cleanId = normalizeTaskId(payloadToSend.taskId ?? payloadToSend.id ?? item.dedupeKey);
         payloadToSend.taskId = cleanId;
         payloadToSend.id = cleanId;
       }
-      if (item.localMediaKey) {
+      if (item.localMediaKey && !payloadToSend.mediaUrl) {
         const media = await getLocalMediaBlob(item.localMediaKey);
         if (media) {
           payloadToSend.fileBase64 = media.fileBase64;
@@ -1516,11 +2015,18 @@ export async function syncWithGoogleAppsScript(
           unknown
         >;
         const remoteUrl = dataObj.mediaUrl || dataObj.fileUrl || dataObj.url;
+        const remoteAtts = Array.isArray(dataObj.attachments)
+          ? normalizeAttachments(dataObj.attachments, false)
+          : undefined;
         workingSubmissions = workingSubmissions.map((s) =>
           s.submissionId === item.dedupeKey
             ? {
                 ...s,
+                attachments: remoteAtts
+                  ? mergeAttachmentLists(remoteAtts, s.attachments)
+                  : s.attachments,
                 mediaUrl: remoteUrl ? String(remoteUrl) : s.mediaUrl,
+                driveFileUrl: remoteUrl ? String(remoteUrl) : s.driveFileUrl,
                 syncStatus: 'synced',
                 syncError: undefined,
               }
@@ -1530,9 +2036,23 @@ export async function syncWithGoogleAppsScript(
           await removeLocalMediaBlob(item.localMediaKey);
         }
       } else if (item.action === 'saveClassLog') {
+        const dataObj = (resp.data && typeof resp.data === 'object' ? resp.data : resp) as Record<
+          string,
+          unknown
+        >;
+        const remoteAtts = Array.isArray(dataObj.attachments)
+          ? normalizeAttachments(dataObj.attachments, false)
+          : undefined;
         workingClassLogs = workingClassLogs.map((l) =>
           l.logId === item.dedupeKey
-            ? { ...l, syncStatus: 'synced', syncError: undefined }
+            ? {
+                ...l,
+                attachments: remoteAtts
+                  ? mergeAttachmentLists(remoteAtts, l.attachments)
+                  : l.attachments,
+                syncStatus: 'synced',
+                syncError: undefined,
+              }
             : l,
         );
       }

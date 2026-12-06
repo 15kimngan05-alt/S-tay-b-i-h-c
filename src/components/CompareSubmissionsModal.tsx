@@ -19,6 +19,7 @@ const SubmissionColumn: React.FC<{
   label: string;
   highlightKeywords: string[];
 }> = ({ sub, label, highlightKeywords }) => {
+  const attachmentCount = sub.attachments?.length || 0;
   const typeLabel =
     sub.type === 'mindmap'
       ? 'Sơ đồ nhánh'
@@ -26,7 +27,11 @@ const SubmissionColumn: React.FC<{
         ? 'Hình ảnh vẽ tay'
         : sub.type === 'audio'
           ? 'Tệp âm thanh'
-          : 'Video';
+          : sub.type === 'file'
+            ? attachmentCount > 1
+              ? `Tệp bài làm (${attachmentCount} tệp)`
+              : 'Tệp bài làm'
+            : 'Video';
 
   return (
     <div className="flex flex-col rounded-2xl border border-slate-200 bg-slate-50/50 p-4 space-y-3.5">
@@ -46,11 +51,20 @@ const SubmissionColumn: React.FC<{
       </div>
 
       {/* Attachment metadata */}
-      {(sub.fileName || sub.fileSize || sub.videoLink || sub.mediaHash || sub.imageFingerprint) && (
+      {(attachmentCount > 0 ||
+        sub.fileName ||
+        sub.fileSize ||
+        sub.videoLink ||
+        sub.mediaHash ||
+        sub.imageFingerprint) && (
         <div className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs text-slate-700 space-y-1">
           <div className="flex items-center gap-1.5 font-semibold text-slate-800">
             <Paperclip className="h-3.5 w-3.5 text-slate-500 shrink-0" />
-            <span className="truncate">{sub.fileName || sub.videoLink || 'Tệp đính kèm'}</span>
+            <span className="truncate">
+              {attachmentCount > 1
+                ? `${attachmentCount} tệp đính kèm (${sub.attachments!.map((a) => a.fileName).join(', ')})`
+                : sub.fileName || sub.attachments?.[0]?.fileName || sub.videoLink || 'Tệp đính kèm'}
+            </span>
           </div>
           <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-[11px] text-slate-500 tabular-nums">
             {sub.fileSize ? <span>Dung lượng: {formatBytes(sub.fileSize)}</span> : null}

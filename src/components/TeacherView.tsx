@@ -1,6 +1,8 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  AlertCircle,
   AlertTriangle,
+  BarChart3,
   BookOpenCheck,
   BookPlus,
   Calendar,
@@ -12,11 +14,14 @@ import {
   Database,
   Edit3,
   FileAudio,
+  FileCheck2,
   GitBranch,
   Image as ImageIcon,
   Lock,
+  Paperclip,
   RefreshCw,
   Search,
+  ShieldCheck,
   Trash2,
   Users,
   Video,
@@ -31,6 +36,7 @@ import {
   Student,
   StudyTask,
   Submission,
+  SubmissionReviewStatus,
 } from '../types';
 import {
   findLatestClassLogForSubject,
@@ -46,9 +52,11 @@ import {
   normalizeSubjectKey,
   stripVietnameseTones,
 } from '../utils/vietnamese';
+import { AttachmentPreviewList, resolveSubmissionAttachments } from './AttachmentPreviewList';
 import { CompareSubmissionsModal } from './CompareSubmissionsModal';
 import { MediaPreview } from './MediaPreview';
 import { MindmapViewer } from './MindmapViewer';
+import { SubmissionStatsDashboard } from './SubmissionStatsDashboard';
 
 interface TeacherViewProps {
   className: string;
@@ -67,10 +75,16 @@ interface TeacherViewProps {
   onOpenStudentsModal: () => void;
   onOpenDataSettings: () => void;
   onLockTeacherMode: () => void;
+  onReviewSubmission: (params: {
+    submissionId: string;
+    reviewStatus: SubmissionReviewStatus;
+    reviewNote: string;
+    reviewedBy: string;
+  }) => Promise<{ synced: boolean; error?: string }>;
 }
 
 type StudentFilter = 'all' | 'missing' | 'submitted' | 'similarity';
-type TeacherTab = 'roster' | 'class_progress';
+type TeacherTab = 'roster' | 'submission_stats' | 'class_progress';
 
 export const TeacherView: React.FC<TeacherViewProps> = ({
   className,
@@ -89,6 +103,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
   onOpenStudentsModal,
   onOpenDataSettings,
   onLockTeacherMode,
+  onReviewSubmission,
 }) => {
   const dayTasks = useMemo(
     () => tasks.filter((t) => t.date === selectedDate),
@@ -143,6 +158,15 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
   const [dupTypeFilter, setDupTypeFilter] = useState<
     'all' | 'file' | 'multi_subject' | 'cross_date' | 'cross_subject' | 'renamed' | 'content'
   >('all');
+  const [reviewDrafts, setReviewDrafts] = useState<
+    Record<string, { status: SubmissionReviewStatus; note: string }>
+  >({});
+  const [savingReviewId, setSavingReviewId] = useState<string | null>(null);
+  const [reviewFeedback, setReviewFeedback] = useState<{
+    subId: string;
+    type: 'ok' | 'warn';
+    text: string;
+  } | null>(null);
 
   const daySubmissions = useMemo(
     () => submissions.filter((s) => s.date === selectedDate),
@@ -491,7 +515,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
     window.setTimeout(() => setCopiedNotice(null), 5000);
   };
 
-  const renderTypeLabel = (type: Submission['type']) => {
+  const renderTypeLabel = (type: Submission['type'], fileCount = 0) => {
     switch (type) {
       case 'mindmap':
         return (
@@ -502,13 +526,19 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
       case 'image':
         return (
           <span className="inline-flex items-center gap-1 text-xs font-medium text-indigo-700">
-            <ImageIcon className="h-3.5 w-3.5" /> Hình ảnh
+            <ImageIcon className="h-3.5 w-3.5" /> Hình ảnh{fileCount > 1 ? ` (${fileCount})` : ''}
           </span>
         );
       case 'audio':
         return (
           <span className="inline-flex items-center gap-1 text-xs font-medium text-teal-700">
-            <FileAudio className="h-3.5 w-3.5" /> Âm thanh
+            <FileAudio className="h-3.5 w-3.5" /> Âm thanh{fileCount > 1 ? ` (${fileCount})` : ''}
+          </span>
+        );
+      case 'file':
+        return (
+          <span className="inline-flex items-center gap-1 text-xs font-medium text-blue-700">
+            <Paperclip className="h-3.5 w-3.5" /> Tệp bài làm{fileCount > 0 ? ` (${fileCount})` : ''}
           </span>
         );
       case 'video':
@@ -653,9 +683,9 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
         </div>
       )}
 
-      {/* Teacher View Sub-Tabs: Roster & Submissions vs Class Progress Logs */}
+      {/* Teacher View Sub-Tabs */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white p-1">
+        <div className="inline-flex flex-wrap items-center gap-1 rounded-xl border border-slate-200 bg-white p-1">
           <button
             type="button"
             onClick={() => setTeacherTab('roster')}
@@ -666,7 +696,19 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
             }`}
           >
             <Users className="h-4 w-4" />
-            Theo dõi 44 HS &amp; Nhiệm vụ
+            Theo dõi {classSize} HS &amp; Nhiệm vụ
+          </button>
+          <button
+            type="button"
+            onClick={() => setTeacherTab('submission_stats')}
+            className={`inline-flex min-h-[38px] items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs sm:text-sm font-semibold transition-colors whitespace-nowrap ${
+              teacherTab === 'submission_stats'
+                ? 'bg-blue-700 text-white'
+                : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'
+            }`}
+          >
+            <BarChart3 className="h-4 w-4" />
+            Thống kê &amp; Kiểm soát nộp bài
           </button>
           <button
             type="button"
@@ -683,7 +725,17 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
         </div>
       </div>
 
-      {teacherTab === 'class_progress' ? (
+      {teacherTab === 'submission_stats' ? (
+        <SubmissionStatsDashboard
+          className={className}
+          students={students}
+          tasks={tasks}
+          submissions={submissions}
+          selectedDate={selectedDate}
+          reviewerLabel="GVCN"
+          onReviewSubmission={onReviewSubmission}
+        />
+      ) : teacherTab === 'class_progress' ? (
         <section className="space-y-5">
           {/* Today's Class Logs from Class Officer */}
           <div className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-5 space-y-3.5">
@@ -737,6 +789,11 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                         )}
                         {log.note && (
                           <p className="text-xs text-slate-600">Ghi chú: {log.note}</p>
+                        )}
+                        {log.attachments && log.attachments.length > 0 && (
+                          <div className="pt-1">
+                            <AttachmentPreviewList attachments={log.attachments} compact />
+                          </div>
                         )}
                         <p className="text-[11px] text-slate-400 tabular-nums">
                           {log.recordedBy || 'Cán bộ lớp'} · {formatTimeShort(log.updatedAt)}
@@ -1123,6 +1180,11 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                     </h3>
                     {activeTask?.focusContent && (
                       <p className="text-sm text-slate-600">{activeTask.focusContent}</p>
+                    )}
+                    {activeTask?.attachments && activeTask.attachments.length > 0 && (
+                      <div className="pt-2">
+                        <AttachmentPreviewList attachments={activeTask.attachments} compact />
+                      </div>
                     )}
                   </div>
 
@@ -1562,11 +1624,26 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                               <div className="shrink-0 text-right">
                                 {sub ? (
                                   <div className="space-y-0.5">
-                                    {renderTypeLabel(sub.type)}
-                                    <p className="font-mono text-[11px] text-slate-500 tabular-nums">
-                                      {formatTimeShort(sub.submittedAt)}
-                                      {sub.syncStatus === 'pending' ? ' · Chờ' : ''}
-                                    </p>
+                                    {renderTypeLabel(
+                                      sub.type,
+                                      resolveSubmissionAttachments(sub).length,
+                                    )}
+                                    <div className="flex items-center justify-end gap-1.5 font-mono text-[11px] text-slate-500 tabular-nums">
+                                      <span>
+                                        {formatTimeShort(sub.submittedAt)}
+                                        {sub.syncStatus === 'pending' ? ' · Chờ' : ''}
+                                      </span>
+                                      {sub.reviewStatus === 'checked' && (
+                                        <span className="font-sans rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700">
+                                          Đã xem
+                                        </span>
+                                      )}
+                                      {sub.reviewStatus === 'resubmit_required' && (
+                                        <span className="font-sans rounded bg-rose-50 px-1.5 py-0.5 text-[10px] font-semibold text-rose-700">
+                                          Nộp lại
+                                        </span>
+                                      )}
+                                    </div>
                                   </div>
                                 ) : (
                                   <span className="text-xs font-semibold text-amber-700">Chưa nộp</span>
@@ -1614,7 +1691,10 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                                     )}
                                   </div>
                                   <div className="shrink-0 text-right">
-                                    {renderTypeLabel(sub.type)}
+                                    {renderTypeLabel(
+                                      sub.type,
+                                      resolveSubmissionAttachments(sub).length,
+                                    )}
                                     <p className="font-mono text-[11px] text-slate-500 tabular-nums">
                                       {formatTimeShort(sub.submittedAt)}
                                     </p>
@@ -1659,7 +1739,10 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                             {inspectedStudent?.name || inspectedSubmission.studentName}
                           </h4>
                           <div className="mt-1 flex flex-wrap items-center gap-2 text-xs">
-                            {renderTypeLabel(inspectedSubmission.type)}
+                            {renderTypeLabel(
+                              inspectedSubmission.type,
+                              resolveSubmissionAttachments(inspectedSubmission).length,
+                            )}
                             <span aria-hidden="true" className="text-slate-300">
                               ·
                             </span>
@@ -1816,7 +1899,8 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                           inspectedSubmission.type === 'mindmap' &&
                           !inspectedSubmission.keywords &&
                           !inspectedSubmission.mediaUrl &&
-                          !inspectedSubmission.driveFileUrl
+                          !inspectedSubmission.driveFileUrl &&
+                          resolveSubmissionAttachments(inspectedSubmission).length === 0
                         ) {
                           return (
                             <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50 px-4 py-4 text-center text-xs text-slate-500">
@@ -1825,6 +1909,142 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                           );
                         }
                         return null;
+                      })()}
+
+                      {/* Inline Teacher Review Control */}
+                      {(() => {
+                        const currentDraft = reviewDrafts[inspectedSubmission.submissionId] || {
+                          status: inspectedSubmission.reviewStatus || 'unreviewed',
+                          note: inspectedSubmission.reviewNote || '',
+                        };
+                        const isSavingReview = savingReviewId === inspectedSubmission.submissionId;
+
+                        return (
+                          <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-2.5">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-800">
+                                <ShieldCheck className="h-4 w-4 text-blue-700" />
+                                Kiểm soát bài nộp (GVCN)
+                              </span>
+                              {inspectedSubmission.reviewedAt && (
+                                <span className="text-[11px] text-slate-500 tabular-nums">
+                                  {inspectedSubmission.reviewedBy || 'GVCN'} ·{' '}
+                                  {formatTimeShort(inspectedSubmission.reviewedAt)}
+                                </span>
+                              )}
+                            </div>
+
+                            <div className="grid grid-cols-3 gap-1.5">
+                              {(
+                                [
+                                  {
+                                    value: 'unreviewed' as SubmissionReviewStatus,
+                                    label: 'Chưa kiểm tra',
+                                    activeClass: 'border-slate-700 bg-slate-800 text-white',
+                                  },
+                                  {
+                                    value: 'checked' as SubmissionReviewStatus,
+                                    label: 'Đã xem / Đạt',
+                                    activeClass: 'border-emerald-700 bg-emerald-700 text-white',
+                                  },
+                                  {
+                                    value: 'resubmit_required' as SubmissionReviewStatus,
+                                    label: 'Cần nộp lại',
+                                    activeClass: 'border-rose-700 bg-rose-700 text-white',
+                                  },
+                                ]
+                              ).map((opt) => {
+                                const active = currentDraft.status === opt.value;
+                                return (
+                                  <button
+                                    key={opt.value}
+                                    type="button"
+                                    onClick={() =>
+                                      setReviewDrafts((prev) => ({
+                                        ...prev,
+                                        [inspectedSubmission.submissionId]: {
+                                          status: opt.value,
+                                          note: currentDraft.note,
+                                        },
+                                      }))
+                                    }
+                                    className={`rounded-lg border px-2 py-1.5 text-[11px] font-semibold transition-colors ${
+                                      active
+                                        ? opt.activeClass
+                                        : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                                    }`}
+                                  >
+                                    {opt.label}
+                                  </button>
+                                );
+                              })}
+                            </div>
+
+                            <div className="flex flex-col gap-2 sm:flex-row">
+                              <input
+                                type="text"
+                                value={currentDraft.note}
+                                onChange={(e) =>
+                                  setReviewDrafts((prev) => ({
+                                    ...prev,
+                                    [inspectedSubmission.submissionId]: {
+                                      status: currentDraft.status,
+                                      note: e.target.value,
+                                    },
+                                  }))
+                                }
+                                placeholder="Nhận xét ngắn cho học sinh (tùy chọn)..."
+                                className="min-h-[38px] flex-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none"
+                              />
+                              <button
+                                type="button"
+                                disabled={isSavingReview}
+                                onClick={async () => {
+                                  setSavingReviewId(inspectedSubmission.submissionId);
+                                  setReviewFeedback(null);
+                                  try {
+                                    const res = await onReviewSubmission({
+                                      submissionId: inspectedSubmission.submissionId,
+                                      reviewStatus: currentDraft.status,
+                                      reviewNote: currentDraft.note,
+                                      reviewedBy: 'GVCN',
+                                    });
+                                    setReviewFeedback({
+                                      subId: inspectedSubmission.submissionId,
+                                      type: res.synced ? 'ok' : 'warn',
+                                      text: res.synced
+                                        ? 'Đã lưu trạng thái kiểm soát lên Google Sheets.'
+                                        : `Đã lưu tạm trên máy (${res.error || 'chờ đồng bộ'}).`,
+                                    });
+                                  } finally {
+                                    setSavingReviewId(null);
+                                  }
+                                }}
+                                className="inline-flex min-h-[38px] shrink-0 items-center justify-center gap-1.5 rounded-lg bg-blue-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-800 disabled:opacity-60 whitespace-nowrap"
+                              >
+                                {currentDraft.status === 'resubmit_required' ? (
+                                  <AlertCircle className="h-3.5 w-3.5" />
+                                ) : (
+                                  <FileCheck2 className="h-3.5 w-3.5" />
+                                )}
+                                {isSavingReview ? 'Đang lưu...' : 'Lưu kiểm soát'}
+                              </button>
+                            </div>
+
+                            {reviewFeedback &&
+                              reviewFeedback.subId === inspectedSubmission.submissionId && (
+                                <p
+                                  className={`text-[11px] font-medium ${
+                                    reviewFeedback.type === 'ok'
+                                      ? 'text-emerald-700'
+                                      : 'text-amber-800'
+                                  }`}
+                                >
+                                  {reviewFeedback.text}
+                                </p>
+                              )}
+                          </div>
+                        );
                       })()}
                     </div>
                   )}

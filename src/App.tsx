@@ -21,6 +21,7 @@ import {
   getSavedStudentId,
   loadLocalState,
   normalizeTaskId,
+  reviewSubmissionWithSync,
   saveClassLogWithSync,
   saveLocalState,
   saveStudentsWithSync,
@@ -36,6 +37,7 @@ import {
   Student,
   StudyTask,
   Submission,
+  SubmissionReviewStatus,
 } from './types';
 import { EncodedMedia } from './utils/media';
 import { formatTimeShort } from './utils/vietnamese';
@@ -307,6 +309,20 @@ export default function App() {
     }
   };
 
+  const handleReviewSubmission = async (params: {
+    submissionId: string;
+    reviewStatus: SubmissionReviewStatus;
+    reviewNote: string;
+    reviewedBy: string;
+  }) => {
+    const res = await reviewSubmissionWithSync(dataRef.current, params);
+    commitData(res.nextState);
+    if (!res.synced && res.error) {
+      setSyncNotice({ type: 'warn', text: res.error });
+    }
+    return { synced: res.synced, error: res.error };
+  };
+
   const handleRequestTeacherMode = () => {
     if (teacherUnlocked) {
       setMode('teacher');
@@ -544,6 +560,7 @@ export default function App() {
             onOpenStudentsModal={() => setStudentsModalOpen(true)}
             onOpenDataSettings={() => setDataSettingsOpen(true)}
             onLockTeacherMode={handleLockTeacherMode}
+            onReviewSubmission={handleReviewSubmission}
           />
         ) : isOfficerActive ? (
           <ClassOfficerView
@@ -551,10 +568,14 @@ export default function App() {
             selectedDate={selectedDate}
             onSelectDate={setSelectedDate}
             classLogs={data.classLogs || []}
+            students={data.students}
+            tasks={data.tasks}
+            submissions={data.submissions}
             syncing={syncing}
             onSyncNow={() => handleSync(false)}
             onSaveClassLog={handleSaveClassLog}
             onDeleteClassLog={handleDeleteClassLog}
+            onReviewSubmission={handleReviewSubmission}
             onLockOfficerMode={handleLockOfficerMode}
             showLockButton={!teacherUnlocked}
           />
@@ -567,6 +588,7 @@ export default function App() {
             onSelectDate={setSelectedDate}
             tasks={data.tasks}
             submissions={data.submissions}
+            classLogs={data.classLogs || []}
             onSubmitWork={handleSubmitWork}
           />
         )}

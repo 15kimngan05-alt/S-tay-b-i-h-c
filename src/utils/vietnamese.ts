@@ -422,8 +422,46 @@ interface AttachmentMatchInfo {
 }
 
 export function compareAttachments(a: Submission, b: Submission): AttachmentMatchInfo {
-  if (a.type === 'mindmap' || b.type === 'mindmap') {
+  const hasAttachmentsA = (a.attachments?.length || 0) > 0 || Boolean(a.mediaHash || a.fileHash || a.imageFingerprint || a.fileSize || a.mediaUrl || a.driveFileUrl || a.videoLink);
+  const hasAttachmentsB = (b.attachments?.length || 0) > 0 || Boolean(b.mediaHash || b.fileHash || b.imageFingerprint || b.fileSize || b.mediaUrl || b.driveFileUrl || b.videoLink);
+  if ((a.type === 'mindmap' && !hasAttachmentsA) || (b.type === 'mindmap' && !hasAttachmentsB)) {
     return { matched: false, score: 0, detail: '', isRenamed: false };
+  }
+
+  // Check across multi-file attachment lists first if present
+  if ((a.attachments?.length || 0) > 0 && (b.attachments?.length || 0) > 0) {
+    for (const attA of a.attachments!) {
+      for (const attB of b.attachments!) {
+        const subAProxy: Submission = {
+          ...a,
+          type: attA.imageFingerprint ? 'image' : 'file',
+          fileName: attA.fileName,
+          mimeType: attA.mimeType,
+          fileSize: attA.fileSize,
+          fileHash: attA.fileHash,
+          mediaHash: attA.mediaHash,
+          imageFingerprint: attA.imageFingerprint,
+          mediaUrl: attA.url,
+          driveFileUrl: attA.url,
+          attachments: undefined,
+        };
+        const subBProxy: Submission = {
+          ...b,
+          type: attB.imageFingerprint ? 'image' : 'file',
+          fileName: attB.fileName,
+          mimeType: attB.mimeType,
+          fileSize: attB.fileSize,
+          fileHash: attB.fileHash,
+          mediaHash: attB.mediaHash,
+          imageFingerprint: attB.imageFingerprint,
+          mediaUrl: attB.url,
+          driveFileUrl: attB.url,
+          attachments: undefined,
+        };
+        const res = compareAttachments(subAProxy, subBProxy);
+        if (res.matched) return res;
+      }
+    }
   }
 
   const nameA = (a.fileName || '').trim().toLowerCase();
@@ -635,7 +673,11 @@ export function computeGlobalDuplicateAnalysis(
   // 1. Detect "1 HS dùng chung 1 ảnh/tệp cho nhiều môn trong ngày"
   const byStudentDay = new Map<string, Submission[]>();
   for (const sub of activeSubs) {
-    if (sub.type === 'mindmap') continue;
+    const hasAnyFile =
+      sub.type !== 'mindmap' ||
+      (sub.attachments?.length || 0) > 0 ||
+      Boolean(sub.mediaUrl || sub.driveFileUrl || sub.mediaHash || sub.fileHash);
+    if (!hasAnyFile) continue;
     const key = `${getStudentSlotKey(sub)}__${sub.date}`;
     const arr = byStudentDay.get(key) || [];
     arr.push(sub);

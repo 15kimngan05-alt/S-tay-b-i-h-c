@@ -254,6 +254,71 @@ export function formatBytes(bytes?: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
+export type AttachmentKind = 'image' | 'audio' | 'video' | 'pdf' | 'word' | 'excel' | 'other';
+
+export function detectAttachmentKind(mimeType?: string, fileName?: string): AttachmentKind {
+  const mime = (mimeType || '').toLowerCase();
+  const name = (fileName || '').toLowerCase();
+
+  if (mime.startsWith('image/') || /\.(jpg|jpeg|png|webp|gif|bmp|heic|heif)$/i.test(name)) {
+    return 'image';
+  }
+  if (mime.startsWith('audio/') || /\.(mp3|m4a|wav|ogg|aac|flac)$/i.test(name)) {
+    return 'audio';
+  }
+  if (mime.startsWith('video/') || /\.(mp4|mov|avi|mkv|m4v|3gp)$/i.test(name)) {
+    return 'video';
+  }
+  if (mime.includes('webm') || /\.webm$/i.test(name)) {
+    return 'audio';
+  }
+  if (mime.includes('pdf') || /\.pdf$/i.test(name)) {
+    return 'pdf';
+  }
+  if (
+    mime.includes('wordprocessingml') ||
+    mime.includes('msword') ||
+    /\.(doc|docx)$/i.test(name)
+  ) {
+    return 'word';
+  }
+  if (
+    mime.includes('spreadsheetml') ||
+    mime.includes('ms-excel') ||
+    /\.(xls|xlsx|csv)$/i.test(name)
+  ) {
+    return 'excel';
+  }
+  return 'other';
+}
+
+export function getAttachmentTypeBadgeLabel(kind: AttachmentKind): string {
+  switch (kind) {
+    case 'image':
+      return 'Ảnh';
+    case 'audio':
+      return 'Âm thanh';
+    case 'video':
+      return 'Video';
+    case 'pdf':
+      return 'PDF';
+    case 'word':
+      return 'Word';
+    case 'excel':
+      return 'Excel';
+    default:
+      return 'Tệp';
+  }
+}
+
+export async function prepareAnyFileForUpload(file: File): Promise<EncodedMedia> {
+  const kind = detectAttachmentKind(file.type, file.name);
+  if (kind === 'image') {
+    return prepareImageForUpload(file);
+  }
+  return prepareFileForUpload(file, file.name || `tep_${Date.now()}`);
+}
+
 // Lightweight IndexedDB media store so large offline photos/audio/video previews
 // never exceed the 5MB localStorage limit.
 const DB_NAME = 'sotay_onbai_media_v1';

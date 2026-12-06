@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import {
+  BarChart3,
   BookOpenCheck,
   Calendar,
   CheckCircle2,
@@ -12,19 +13,39 @@ import {
   Trash2,
 } from 'lucide-react';
 import { POPULAR_SUBJECTS } from '../data/defaultStudents';
-import { ClassLessonLog, LessonProgressStatus } from '../types';
+import {
+  AttachmentFile,
+  ClassLessonLog,
+  LessonProgressStatus,
+  Student,
+  StudyTask,
+  Submission,
+  SubmissionReviewStatus,
+} from '../types';
 import { getProgressStatusLabel } from '../utils/lessonProgress';
 import { formatDateVi, formatTimeShort } from '../utils/vietnamese';
+import { AttachmentPreviewList } from './AttachmentPreviewList';
+import { MultiFileDropzone } from './MultiFileDropzone';
+import { SubmissionStatsDashboard } from './SubmissionStatsDashboard';
 
 interface ClassOfficerViewProps {
   className: string;
   selectedDate: string;
   onSelectDate: (date: string) => void;
   classLogs: ClassLessonLog[];
+  students: Student[];
+  tasks: StudyTask[];
+  submissions: Submission[];
   syncing: boolean;
   onSyncNow: () => Promise<void>;
   onSaveClassLog: (log: ClassLessonLog) => Promise<{ synced: boolean; error?: string }>;
   onDeleteClassLog: (log: ClassLessonLog) => Promise<void>;
+  onReviewSubmission: (params: {
+    submissionId: string;
+    reviewStatus: SubmissionReviewStatus;
+    reviewNote: string;
+    reviewedBy: string;
+  }) => Promise<{ synced: boolean; error?: string }>;
   onLockOfficerMode: () => void;
   showLockButton?: boolean;
 }
@@ -40,19 +61,25 @@ export const ClassOfficerView: React.FC<ClassOfficerViewProps> = ({
   selectedDate,
   onSelectDate,
   classLogs,
+  students,
+  tasks,
+  submissions,
   syncing,
   onSyncNow,
   onSaveClassLog,
   onDeleteClassLog,
+  onReviewSubmission,
   onLockOfficerMode,
   showLockButton = true,
 }) => {
+  const [officerTab, setOfficerTab] = useState<'logs' | 'submission_stats'>('logs');
   const [editingLogId, setEditingLogId] = useState<string | null>(null);
   const [subject, setSubject] = useState<string>('Toán');
   const [lessonTitle, setLessonTitle] = useState<string>('');
   const [taughtSection, setTaughtSection] = useState<string>('');
   const [progressStatus, setProgressStatus] = useState<LessonProgressStatus>('completed');
   const [note, setNote] = useState<string>('');
+  const [attachments, setAttachments] = useState<AttachmentFile[]>([]);
   const [recordedBy, setRecordedBy] = useState<string>(() => {
     try {
       return localStorage.getItem('sotay_officer_name_v1') || '';
@@ -106,9 +133,11 @@ export const ClassOfficerView: React.FC<ClassOfficerViewProps> = ({
     setTaughtSection('');
     setProgressStatus('completed');
     setNote('');
+    setAttachments([]);
   };
 
   const handleLoadForEdit = (log: ClassLessonLog) => {
+    setOfficerTab('logs');
     setEditingLogId(log.logId);
     onSelectDate(log.date);
     setSubject(log.subject);
@@ -116,6 +145,7 @@ export const ClassOfficerView: React.FC<ClassOfficerViewProps> = ({
     setTaughtSection(log.taughtSection);
     setProgressStatus(log.progressStatus);
     setNote(log.note);
+    setAttachments(log.attachments || []);
     if (log.recordedBy) setRecordedBy(log.recordedBy);
     setFeedback(null);
     window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -156,6 +186,7 @@ export const ClassOfficerView: React.FC<ClassOfficerViewProps> = ({
         taughtSection: taughtSection.trim(),
         progressStatus,
         note: note.trim(),
+        attachments: attachments.length > 0 ? attachments : undefined,
         recordedBy: recordedBy.trim() || 'Cán bộ lớp',
         updatedAt: new Date().toISOString(),
       };
@@ -233,6 +264,47 @@ export const ClassOfficerView: React.FC<ClassOfficerViewProps> = ({
         </div>
       </section>
 
+      {/* Class Officer Sub-Tabs */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="inline-flex flex-wrap items-center gap-1 rounded-xl border border-slate-200 bg-white p-1">
+          <button
+            type="button"
+            onClick={() => setOfficerTab('logs')}
+            className={`inline-flex min-h-[38px] items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs sm:text-sm font-semibold transition-colors whitespace-nowrap ${
+              officerTab === 'logs'
+                ? 'bg-teal-700 text-white'
+                : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'
+            }`}
+          >
+            <BookOpenCheck className="h-4 w-4" />
+            Nhật ký bài đã học
+          </button>
+          <button
+            type="button"
+            onClick={() => setOfficerTab('submission_stats')}
+            className={`inline-flex min-h-[38px] items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs sm:text-sm font-semibold transition-colors whitespace-nowrap ${
+              officerTab === 'submission_stats'
+                ? 'bg-blue-700 text-white'
+                : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'
+            }`}
+          >
+            <BarChart3 className="h-4 w-4" />
+            Thống kê &amp; Kiểm soát nộp bài
+          </button>
+        </div>
+      </div>
+
+      {officerTab === 'submission_stats' ? (
+        <SubmissionStatsDashboard
+          className={className}
+          students={students}
+          tasks={tasks}
+          submissions={submissions}
+          selectedDate={selectedDate}
+          reviewerLabel={recordedBy.trim() || 'Cán bộ lớp'}
+          onReviewSubmission={onReviewSubmission}
+        />
+      ) : (
       <div className="grid gap-5 lg:grid-cols-12 items-start">
         {/* Left: Quick Entry Form (Mobile-optimized) */}
         <section className="lg:col-span-6 rounded-2xl border border-slate-200 bg-white p-4 sm:p-5">
@@ -372,6 +444,14 @@ export const ClassOfficerView: React.FC<ClassOfficerViewProps> = ({
               </div>
             </div>
 
+            <MultiFileDropzone
+              items={attachments}
+              onChange={(nextItems) => setAttachments(nextItems)}
+              title="Tệp / tài liệu ghi chú tiến độ (tùy chọn)"
+              subtitle="Đính kèm ảnh bảng, PDF, Word, Excel hoặc ghi âm hướng dẫn trên lớp để học sinh xem trực tiếp."
+              compact
+            />
+
             {feedback && (
               <div
                 className={`rounded-xl border px-3.5 py-2.5 text-xs sm:text-sm font-medium ${
@@ -470,6 +550,12 @@ export const ClassOfficerView: React.FC<ClassOfficerViewProps> = ({
                       </p>
                     )}
 
+                    {log.attachments && log.attachments.length > 0 && (
+                      <div className="pt-1">
+                        <AttachmentPreviewList attachments={log.attachments} compact />
+                      </div>
+                    )}
+
                     <p className="text-[11px] text-slate-400 tabular-nums">
                       Ghi bởi: {log.recordedBy || 'Cán bộ lớp'} · Cập nhật{' '}
                       {formatTimeShort(log.updatedAt)}
@@ -541,6 +627,7 @@ export const ClassOfficerView: React.FC<ClassOfficerViewProps> = ({
           </div>
         </section>
       </div>
+      )}
     </div>
   );
 };
