@@ -66,6 +66,7 @@ interface TeacherViewProps {
   tasks: StudyTask[];
   submissions: Submission[];
   classLogs: ClassLessonLog[];
+  dismissedAlertIds: string[];
   syncing: boolean;
   onSyncNow: () => Promise<void>;
   onOpenAddTask: (preselectedSubject?: string) => void;
@@ -81,6 +82,7 @@ interface TeacherViewProps {
     reviewNote: string;
     reviewedBy: string;
   }) => Promise<{ synced: boolean; error?: string }>;
+  onDismissDuplicateAlerts: (alertIds: string[]) => Promise<{ synced: boolean; error?: string }>;
 }
 
 type StudentFilter = 'all' | 'missing' | 'submitted' | 'similarity';
@@ -94,6 +96,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
   tasks,
   submissions,
   classLogs,
+  dismissedAlertIds,
   syncing,
   onSyncNow,
   onOpenAddTask,
@@ -104,6 +107,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
   onOpenDataSettings,
   onLockTeacherMode,
   onReviewSubmission,
+  onDismissDuplicateAlerts,
 }) => {
   const dayTasks = useMemo(
     () => tasks.filter((t) => t.date === selectedDate),
@@ -166,6 +170,12 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
     subId: string;
     type: 'ok' | 'warn';
     text: string;
+  } | null>(null);
+  const [selectedAlertIds, setSelectedAlertIds] = useState<string[]>([]);
+  const [dismissingAlerts, setDismissingAlerts] = useState(false);
+  const [confirmBulkDismiss, setConfirmBulkDismiss] = useState<{
+    ids: string[];
+    label: string;
   } | null>(null);
 
   const daySubmissions = useMemo(
@@ -313,7 +323,10 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
     similarityMap: Record<string, SimilarityMatch[]>;
     duplicatePairs: DuplicatePair[];
     multiSubjectReuseGroups: MultiSubjectReuseGroup[];
-  }>(() => computeGlobalDuplicateAnalysis(submissions, tasks), [submissions, tasks]);
+  }>(
+    () => computeGlobalDuplicateAnalysis(submissions, tasks, dismissedAlertIds),
+    [submissions, tasks, dismissedAlertIds],
+  );
 
   const scopedMultiGroups = useMemo(() => {
     if (dupScope === 'date_related') {
@@ -401,6 +414,50 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
         );
     }
   }, [scopedNonMultiPairs, dupTypeFilter]);
+
+  const visibleAlertIds = useMemo(
+    () => [
+      ...visibleMultiGroups.map((g) => g.groupId),
+      ...visibleDuplicatePairs.map((p) => p.pairId),
+    ],
+    [visibleMultiGroups, visibleDuplicatePairs],
+  );
+
+  const selectedVisibleAlertIds = useMemo(() => {
+    const selectedSet = new Set(selectedAlertIds);
+    return visibleAlertIds.filter((id) => selectedSet.has(id));
+  }, [selectedAlertIds, visibleAlertIds]);
+
+  const allVisibleSelected =
+    visibleAlertIds.length > 0 && selectedVisibleAlertIds.length === visibleAlertIds.length;
+
+  const toggleSelectAlert = (alertId: string) => {
+    setSelectedAlertIds((prev) =>
+      prev.includes(alertId) ? prev.filter((id) => id !== alertId) : [...prev, alertId],
+    );
+  };
+
+  const toggleSelectAllVisibleAlerts = () => {
+    if (allVisibleSelected) {
+      const visibleSet = new Set(visibleAlertIds);
+      setSelectedAlertIds((prev) => prev.filter((id) => !visibleSet.has(id)));
+    } else {
+      setSelectedAlertIds((prev) => Array.from(new Set([...prev, ...visibleAlertIds])));
+    }
+  };
+
+  const executeDismissAlerts = async (ids: string[]) => {
+    if (ids.length === 0) return;
+    setDismissingAlerts(true);
+    try {
+      await onDismissDuplicateAlerts(ids);
+      const removedSet = new Set(ids);
+      setSelectedAlertIds((prev) => prev.filter((id) => !removedSet.has(id)));
+      setConfirmBulkDismiss(null);
+    } finally {
+      setDismissingAlerts(false);
+    }
+  };
 
   const classSize = students.length || FIXED_CLASS_SIZE;
 
@@ -1353,141 +1410,243 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                     Đã rà soát tách biệt 2 cơ chế: (1) Trùng tệp đính kèm (SHA-256 / dung lượng / vân tay ảnh bỏ qua tên file) và (2) Trùng văn bản từ 80 ký tự trở lên sau khi loại trừ tên bài học &amp; từ khóa chung (cảnh báo đỏ ≥ 90%, tham khảo nhẹ 80%–89%). Chưa phát hiện cặp nào khớp bộ lọc.
                   </p>
                 ) : (
-                  <div className="divide-y divide-slate-100 rounded-xl border border-slate-200 overflow-hidden">
-                    {/* Same-student same-day multi-subject image reuse alerts */}
-                    {visibleMultiGroups.map((group) => (
-                      <div
-                        key={group.groupId}
-                        className="flex flex-col gap-2.5 bg-rose-50/70 px-3.5 py-3 sm:flex-row sm:items-center sm:justify-between"
-                      >
-                        <div className="min-w-0 space-y-1">
-                          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-sm font-bold text-slate-900">
-                            <span className="text-rose-700">
-                              Trùng tệp đính kèm ({group.score}%)
-                            </span>
-                            <span aria-hidden="true" className="text-slate-400">·</span>
-                            <span className="text-xs font-semibold text-rose-800">
-                              {group.reasonLabel} ({group.matchedSubjectCount}/{group.totalDayTaskCount} môn)
-                            </span>
-                            {group.hasRenamedFiles && (
-                              <>
-                                <span aria-hidden="true" className="text-slate-400">·</span>
-                                <span className="text-xs font-semibold text-violet-700">
-                                  Khác tên file
-                                </span>
-                              </>
-                            )}
-                          </div>
-                          <p className="text-xs text-slate-800">
-                            <span className="font-bold">{group.studentName}</span>
-                            <span aria-hidden="true"> · </span>
-                            <span className="tabular-nums">Ngày {formatDateVi(group.date)}</span>
-                            <span aria-hidden="true"> · </span>
-                            <span>
-                              Các môn:{' '}
-                              <span className="font-semibold text-blue-700">
-                                {group.submissions
-                                  .map(
-                                    (s) =>
-                                      `${s.subject} (${formatTimeShort(s.submittedAt) || 'chưa rõ giờ'}${s.fileName ? ` · ${s.fileName}` : ''})`,
-                                  )
-                                  .join(', ')}
-                              </span>
-                            </span>
-                          </p>
-                          <p className="text-[11px] text-slate-600">{group.fileMatchDetail}</p>
-                        </div>
+                  <div className="space-y-2.5">
+                    {/* Bulk selection & delete toolbar */}
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2">
+                      <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-semibold text-slate-800 select-none">
+                        <input
+                          type="checkbox"
+                          checked={allVisibleSelected}
+                          onChange={toggleSelectAllVisibleAlerts}
+                          className="h-4 w-4 rounded border-slate-300 text-blue-700 focus:ring-blue-600"
+                        />
+                        <span className="tabular-nums">
+                          Chọn tất cả đang hiển thị ({visibleAlertIds.length})
+                        </span>
+                      </label>
 
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setComparingPair(null);
-                            setComparingMultiGroup(group);
-                          }}
-                          className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-rose-300 bg-white px-3 py-1.5 text-xs font-semibold text-rose-800 transition-colors hover:bg-rose-50 whitespace-nowrap"
-                        >
-                          <Columns2 className="h-3.5 w-3.5 text-rose-700" />
-                          Đối chiếu các bài cạnh nhau
-                        </button>
-                      </div>
-                    ))}
-
-                    {/* Cross-student / cross-date / cross-subject / content duplicate pairs */}
-                    {visibleDuplicatePairs.map((pair) => {
-                      const extraTags = pair.tags.filter(
-                        (t) =>
-                          t !== pair.reasonLabel &&
-                          t !== 'Giống nhiều ý chính (tham khảo nhẹ)',
-                      );
-                      const timeA = formatTimeShort(pair.subA.submittedAt);
-                      const timeB = formatTimeShort(pair.subB.submittedAt);
-
-                      return (
-                        <div
-                          key={pair.pairId}
-                          className={`flex flex-col gap-2.5 px-3.5 py-3 sm:flex-row sm:items-center sm:justify-between ${
-                            pair.level === 'high' ? 'bg-rose-50/50' : 'bg-amber-50/40'
-                          }`}
-                        >
-                          <div className="min-w-0 space-y-1">
-                            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-sm font-bold text-slate-900">
-                              <span
-                                className={
-                                  pair.level === 'high' ? 'text-rose-700' : 'text-amber-800'
-                                }
-                              >
-                                {pair.reasonLabel} ({pair.score}%)
-                              </span>
-                              {pair.level === 'medium' && (
-                                <span className="text-xs font-medium text-amber-700">
-                                  · Tham khảo nhẹ
-                                </span>
-                              )}
-                              {extraTags.length > 0 && (
-                                <>
-                                  <span aria-hidden="true" className="text-slate-400">·</span>
-                                  <span className="text-xs font-semibold text-slate-700">
-                                    {extraTags.join(' · ')}
-                                  </span>
-                                </>
-                              )}
-                            </div>
-
-                            <p className="text-xs text-slate-800 tabular-nums">
-                              <span className="font-bold text-slate-900">{pair.subA.studentName}</span>
-                              <span className="text-slate-600">
-                                {' '}
-                                (nộp {timeA || '—'} · {formatDateVi(pair.subA.date)} · {pair.subA.subject})
-                              </span>
-                              <span className="mx-1.5 font-bold text-slate-400">↔</span>
-                              <span className="font-bold text-slate-900">{pair.subB.studentName}</span>
-                              <span className="text-slate-600">
-                                {' '}
-                                (nộp {timeB || '—'} · {formatDateVi(pair.subB.date)} · {pair.subB.subject})
-                              </span>
-                            </p>
-
-                            {(pair.fileMatchDetail || pair.sharedKeywords.length > 0) && (
-                              <p className="text-[11px] text-slate-600">
-                                {pair.fileMatchDetail || `Ý trùng (ngoài từ khóa nhiệm vụ): ${pair.sharedKeywords.slice(0, 4).join(', ')}`}
-                              </p>
-                            )}
-                          </div>
-
+                      <div className="flex flex-wrap items-center gap-2">
+                        {selectedVisibleAlertIds.length > 0 && (
                           <button
                             type="button"
-                            onClick={() => {
-                              setComparingMultiGroup(null);
-                              setComparingPair(pair);
-                            }}
-                            className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-800 transition-colors hover:bg-slate-50 whitespace-nowrap"
+                            disabled={dismissingAlerts}
+                            onClick={() =>
+                              setConfirmBulkDismiss({
+                                ids: selectedVisibleAlertIds,
+                                label: `${selectedVisibleAlertIds.length} cảnh báo đã chọn`,
+                              })
+                            }
+                            className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-rose-700 disabled:opacity-60 whitespace-nowrap tabular-nums"
                           >
-                            <Columns2 className="h-3.5 w-3.5 text-blue-700" />
-                            So sánh song song
+                            <Trash2 className="h-3.5 w-3.5" />
+                            Xóa đã chọn ({selectedVisibleAlertIds.length})
                           </button>
-                        </div>
-                      );
-                    })}
+                        )}
+                        <button
+                          type="button"
+                          disabled={dismissingAlerts}
+                          onClick={() =>
+                            setConfirmBulkDismiss({
+                              ids: visibleAlertIds,
+                              label: `tất cả ${visibleAlertIds.length} cảnh báo đang hiển thị theo bộ lọc`,
+                            })
+                          }
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-rose-200 bg-white px-3 py-1.5 text-xs font-semibold text-rose-700 transition-colors hover:bg-rose-50 disabled:opacity-60 whitespace-nowrap tabular-nums"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                          Xóa tất cả đang hiển thị ({visibleAlertIds.length})
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="divide-y divide-slate-100 rounded-xl border border-slate-200 overflow-hidden">
+                      {/* Same-student same-day multi-subject image reuse alerts */}
+                      {visibleMultiGroups.map((group) => {
+                        const isChecked = selectedAlertIds.includes(group.groupId);
+                        return (
+                          <div
+                            key={group.groupId}
+                            className={`flex flex-col gap-2.5 px-3.5 py-3 sm:flex-row sm:items-center sm:justify-between ${
+                              isChecked ? 'bg-rose-100/70' : 'bg-rose-50/70'
+                            }`}
+                          >
+                            <div className="flex items-start gap-3 min-w-0 flex-1">
+                              <input
+                                type="checkbox"
+                                aria-label={`Chọn cảnh báo của ${group.studentName}`}
+                                checked={isChecked}
+                                onChange={() => toggleSelectAlert(group.groupId)}
+                                className="mt-1 h-4 w-4 shrink-0 cursor-pointer rounded border-slate-300 text-rose-700 focus:ring-rose-600"
+                              />
+                              <div className="min-w-0 space-y-1">
+                                <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-sm font-bold text-slate-900">
+                                  <span className="text-rose-700">
+                                    Trùng tệp đính kèm ({group.score}%)
+                                  </span>
+                                  <span aria-hidden="true" className="text-slate-400">·</span>
+                                  <span className="text-xs font-semibold text-rose-800">
+                                    {group.reasonLabel} ({group.matchedSubjectCount}/{group.totalDayTaskCount} môn)
+                                  </span>
+                                  {group.hasRenamedFiles && (
+                                    <>
+                                      <span aria-hidden="true" className="text-slate-400">·</span>
+                                      <span className="text-xs font-semibold text-violet-700">
+                                        Khác tên file
+                                      </span>
+                                    </>
+                                  )}
+                                </div>
+                                <p className="text-xs text-slate-800">
+                                  <span className="font-bold">{group.studentName}</span>
+                                  <span aria-hidden="true"> · </span>
+                                  <span className="tabular-nums">Ngày {formatDateVi(group.date)}</span>
+                                  <span aria-hidden="true"> · </span>
+                                  <span>
+                                    Các môn:{' '}
+                                    <span className="font-semibold text-blue-700">
+                                      {group.submissions
+                                        .map(
+                                          (s) =>
+                                            `${s.subject} (${formatTimeShort(s.submittedAt) || 'chưa rõ giờ'}${s.fileName ? ` · ${s.fileName}` : ''})`,
+                                        )
+                                        .join(', ')}
+                                    </span>
+                                  </span>
+                                </p>
+                                <p className="text-[11px] text-slate-600">{group.fileMatchDetail}</p>
+                              </div>
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-1.5 shrink-0 pl-7 sm:pl-0">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setComparingPair(null);
+                                  setComparingMultiGroup(group);
+                                }}
+                                className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-rose-300 bg-white px-3 py-1.5 text-xs font-semibold text-rose-800 transition-colors hover:bg-rose-50 whitespace-nowrap"
+                              >
+                                <Columns2 className="h-3.5 w-3.5 text-rose-700" />
+                                Đối chiếu các bài cạnh nhau
+                              </button>
+                              <button
+                                type="button"
+                                disabled={dismissingAlerts}
+                                onClick={() => executeDismissAlerts([group.groupId])}
+                                title="Xóa vĩnh viễn cảnh báo trùng lặp này (không xóa bài nộp của học sinh)"
+                                className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-600 transition-colors hover:border-rose-300 hover:bg-rose-50 hover:text-rose-700 disabled:opacity-60 whitespace-nowrap"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                                Xóa
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+
+                      {/* Cross-student / cross-date / cross-subject / content duplicate pairs */}
+                      {visibleDuplicatePairs.map((pair) => {
+                        const extraTags = pair.tags.filter(
+                          (t) =>
+                            t !== pair.reasonLabel &&
+                            t !== 'Giống nhiều ý chính (tham khảo nhẹ)',
+                        );
+                        const timeA = formatTimeShort(pair.subA.submittedAt);
+                        const timeB = formatTimeShort(pair.subB.submittedAt);
+                        const isChecked = selectedAlertIds.includes(pair.pairId);
+
+                        return (
+                          <div
+                            key={pair.pairId}
+                            className={`flex flex-col gap-2.5 px-3.5 py-3 sm:flex-row sm:items-center sm:justify-between ${
+                              isChecked
+                                ? 'bg-blue-50/80'
+                                : pair.level === 'high'
+                                  ? 'bg-rose-50/50'
+                                  : 'bg-amber-50/40'
+                            }`}
+                          >
+                            <div className="flex items-start gap-3 min-w-0 flex-1">
+                              <input
+                                type="checkbox"
+                                aria-label={`Chọn cảnh báo ${pair.subA.studentName} và ${pair.subB.studentName}`}
+                                checked={isChecked}
+                                onChange={() => toggleSelectAlert(pair.pairId)}
+                                className="mt-1 h-4 w-4 shrink-0 cursor-pointer rounded border-slate-300 text-blue-700 focus:ring-blue-600"
+                              />
+                              <div className="min-w-0 space-y-1">
+                                <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-sm font-bold text-slate-900">
+                                  <span
+                                    className={
+                                      pair.level === 'high' ? 'text-rose-700' : 'text-amber-800'
+                                    }
+                                  >
+                                    {pair.reasonLabel} ({pair.score}%)
+                                  </span>
+                                  {pair.level === 'medium' && (
+                                    <span className="text-xs font-medium text-amber-700">
+                                      · Tham khảo nhẹ
+                                    </span>
+                                  )}
+                                  {extraTags.length > 0 && (
+                                    <>
+                                      <span aria-hidden="true" className="text-slate-400">·</span>
+                                      <span className="text-xs font-semibold text-slate-700">
+                                        {extraTags.join(' · ')}
+                                      </span>
+                                    </>
+                                  )}
+                                </div>
+
+                                <p className="text-xs text-slate-800 tabular-nums">
+                                  <span className="font-bold text-slate-900">{pair.subA.studentName}</span>
+                                  <span className="text-slate-600">
+                                    {' '}
+                                    (nộp {timeA || '—'} · {formatDateVi(pair.subA.date)} · {pair.subA.subject})
+                                  </span>
+                                  <span className="mx-1.5 font-bold text-slate-400">↔</span>
+                                  <span className="font-bold text-slate-900">{pair.subB.studentName}</span>
+                                  <span className="text-slate-600">
+                                    {' '}
+                                    (nộp {timeB || '—'} · {formatDateVi(pair.subB.date)} · {pair.subB.subject})
+                                  </span>
+                                </p>
+
+                                {(pair.fileMatchDetail || pair.sharedKeywords.length > 0) && (
+                                  <p className="text-[11px] text-slate-600">
+                                    {pair.fileMatchDetail || `Ý trùng (ngoài từ khóa nhiệm vụ): ${pair.sharedKeywords.slice(0, 4).join(', ')}`}
+                                  </p>
+                                )}
+                              </div>
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-1.5 shrink-0 pl-7 sm:pl-0">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setComparingMultiGroup(null);
+                                  setComparingPair(pair);
+                                }}
+                                className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-800 transition-colors hover:bg-slate-50 whitespace-nowrap"
+                              >
+                                <Columns2 className="h-3.5 w-3.5 text-blue-700" />
+                                So sánh song song
+                              </button>
+                              <button
+                                type="button"
+                                disabled={dismissingAlerts}
+                                onClick={() => executeDismissAlerts([pair.pairId])}
+                                title="Xóa vĩnh viễn cảnh báo trùng lặp này (không xóa bài nộp của học sinh)"
+                                className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-600 transition-colors hover:border-rose-300 hover:bg-rose-50 hover:text-rose-700 disabled:opacity-60 whitespace-nowrap"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                                Xóa
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
                   </div>
                 )}
               </div>
@@ -2073,6 +2232,78 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
             setComparingMultiGroup(null);
           }}
         />
+      )}
+
+      {/* Short Confirmation Dialog for Bulk Duplicate Alert Dismissal */}
+      {confirmBulkDismiss && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4"
+          role="dialog"
+          aria-modal="true"
+          onClick={() => {
+            if (!dismissingAlerts) setConfirmBulkDismiss(null);
+          }}
+        >
+          <div
+            className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-5 shadow-xl space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-rose-50 text-rose-700">
+                  <Trash2 className="h-4.5 w-4.5" />
+                </div>
+                <div>
+                  <h3 className="text-base font-bold text-slate-900">
+                    Xác nhận xóa cảnh báo trùng lặp
+                  </h3>
+                  <p className="text-xs text-slate-500">
+                    Áp dụng cho {confirmBulkDismiss.label}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={dismissingAlerts}
+                onClick={() => setConfirmBulkDismiss(null)}
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-3 text-xs leading-relaxed text-slate-700 space-y-1">
+              <p>
+                Các cảnh báo này sẽ bị ẩn <strong>vĩnh viễn</strong> khỏi danh sách đối chiếu trên mọi thiết bị (lưu đồng bộ lên Google Sheets).
+              </p>
+              <p className="font-semibold text-emerald-700">
+                Bài nộp và tệp đính kèm gốc của học sinh vẫn được bảo toàn nguyên vẹn.
+              </p>
+            </div>
+
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={dismissingAlerts}
+                onClick={() => setConfirmBulkDismiss(null)}
+                className="rounded-xl border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+              >
+                Hủy
+              </button>
+              <button
+                type="button"
+                disabled={dismissingAlerts}
+                onClick={() => executeDismissAlerts(confirmBulkDismiss.ids)}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-rose-600 px-4 py-2 text-xs font-semibold text-white hover:bg-rose-700 disabled:opacity-60"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                {dismissingAlerts
+                  ? 'Đang xóa...'
+                  : `Xóa vĩnh viễn (${confirmBulkDismiss.ids.length})`}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

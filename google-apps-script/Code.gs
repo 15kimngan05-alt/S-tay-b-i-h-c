@@ -47,6 +47,7 @@ function doGet(e) {
         ok: true,
         tasks: filteredTasks,
         deletedTaskIds: deletedIds,
+        dismissedAlertIds: readDismissedAlertIds_(),
         submissions: filteredSubs,
         classLogs: filteredLogs,
       });
@@ -67,6 +68,7 @@ function doGet(e) {
       students: readStudents_(),
       tasks: readTasks_(),
       deletedTaskIds: readDeletedTaskIds_(),
+      dismissedAlertIds: readDismissedAlertIds_(),
       submissions: readSubmissions_(),
       classLogs: readClassLogs_(),
     });
@@ -176,6 +178,19 @@ function doPost(e) {
     if (action === 'deleteClassLog') {
       deleteClassLog_(body.logId, body.date, body.subject);
       return jsonResponse_({ ok: true, deletedLogId: body.logId || '' });
+    }
+
+    if (action === 'dismissDuplicateAlerts') {
+      var incomingIds = Array.isArray(body.alertIds)
+        ? body.alertIds
+        : body.alertId
+          ? [body.alertId]
+          : [];
+      var updatedDismissed = addDismissedAlertIds_(incomingIds);
+      return jsonResponse_({
+        ok: true,
+        dismissedAlertIds: updatedDismissed,
+      });
     }
 
     return jsonResponse_({ ok: false, error: 'Action không hợp lệ: ' + action });
@@ -327,6 +342,77 @@ function removeDeletedTaskId_(taskId) {
   if (filtered.length !== existing.length) {
     writeSetting_('deletedTaskIds', JSON.stringify(filtered));
   }
+}
+
+function readDismissedAlertIds_() {
+  var out = [];
+  var seen = {};
+  var keys = ['dismissedAlertIds', 'dismissedAlertIds_2', 'dismissedAlertIds_3', 'dismissedAlertIds_4'];
+  keys.forEach(function (k) {
+    var raw = readSetting_(k);
+    if (!raw) return;
+    try {
+      var parsed = JSON.parse(raw);
+      if (!Array.isArray(parsed)) return;
+      parsed.forEach(function (id) {
+        var clean = String(id || '').trim();
+        if (clean && !seen[clean]) {
+          seen[clean] = true;
+          out.push(clean);
+        }
+      });
+    } catch (e) {
+      // ignore malformed chunk
+    }
+  });
+  return out;
+}
+
+function addDismissedAlertIds_(alertIds) {
+  var existing = readDismissedAlertIds_();
+  var seen = {};
+  existing.forEach(function (id) {
+    seen[id] = true;
+  });
+
+  if (Array.isArray(alertIds)) {
+    alertIds.forEach(function (rawId) {
+      var clean = String(rawId || '').trim();
+      if (clean && !seen[clean]) {
+        seen[clean] = true;
+        existing.push(clean);
+      }
+    });
+  }
+
+  // Keep up to 2000 most recent dismissed alert IDs, split safely across Settings rows (<40k chars/cell)
+  if (existing.length > 2000) {
+    existing = existing.slice(existing.length - 2000);
+  }
+
+  var chunks = [];
+  var currentChunk = [];
+  for (var i = 0; i < existing.length; i++) {
+    currentChunk.push(existing[i]);
+    if (JSON.stringify(currentChunk).length > 38000) {
+      currentChunk.pop();
+      chunks.push(currentChunk);
+      currentChunk = [existing[i]];
+    }
+  }
+  if (currentChunk.length > 0 || chunks.length === 0) {
+    chunks.push(currentChunk);
+  }
+
+  var keys = ['dismissedAlertIds', 'dismissedAlertIds_2', 'dismissedAlertIds_3', 'dismissedAlertIds_4'];
+  for (var kIdx = 0; kIdx < keys.length; kIdx++) {
+    if (kIdx < chunks.length) {
+      writeSetting_(keys[kIdx], JSON.stringify(chunks[kIdx]));
+    } else if (readSetting_(keys[kIdx])) {
+      writeSetting_(keys[kIdx], '[]');
+    }
+  }
+  return existing;
 }
 
 function getStudentHeaders_() {

@@ -16,10 +16,12 @@ import {
   deduplicateTasks,
   deleteClassLogWithSync,
   deleteTaskWithSync,
+  dismissDuplicateAlertsWithSync,
   fetchByDateFromGas,
   filterTasksByDeleted,
   getSavedStudentId,
   loadLocalState,
+  normalizeDismissedAlertIds,
   normalizeTaskId,
   reviewSubmissionWithSync,
   saveClassLogWithSync,
@@ -174,6 +176,10 @@ export default function App() {
           ...prev,
           tasks: nextTasks,
           deletedTaskIds: combinedDeletedIds,
+          dismissedAlertIds: normalizeDismissedAlertIds([
+            ...(prev.dismissedAlertIds || []),
+            ...(fetched.dismissedAlertIds || []),
+          ]),
           submissions: deduplicateSubmissions([...prev.submissions, ...fetched.submissions]),
           classLogs: deduplicateClassLogs([...(prev.classLogs || []), ...fetched.classLogs]),
         };
@@ -319,6 +325,24 @@ export default function App() {
     commitData(res.nextState);
     if (!res.synced && res.error) {
       setSyncNotice({ type: 'warn', text: res.error });
+    }
+    return { synced: res.synced, error: res.error };
+  };
+
+  const handleDismissDuplicateAlerts = async (alertIds: string[]) => {
+    const res = await dismissDuplicateAlertsWithSync(dataRef.current, alertIds);
+    commitData(res.nextState);
+    if (res.synced) {
+      setSyncNotice({
+        type: 'info',
+        text: `Đã xóa vĩnh viễn ${alertIds.length} cảnh báo trùng lặp (đã đồng bộ lên Google Sheets, bài làm gốc của học sinh vẫn giữ nguyên).`,
+      });
+      window.setTimeout(() => setSyncNotice(null), 4000);
+    } else if (res.error) {
+      setSyncNotice({
+        type: 'warn',
+        text: `Đã ẩn ${alertIds.length} cảnh báo trên máy và xếp hàng đồng bộ khi có mạng (${res.error}).`,
+      });
     }
     return { synced: res.synced, error: res.error };
   };
@@ -561,6 +585,8 @@ export default function App() {
             onOpenDataSettings={() => setDataSettingsOpen(true)}
             onLockTeacherMode={handleLockTeacherMode}
             onReviewSubmission={handleReviewSubmission}
+            dismissedAlertIds={data.dismissedAlertIds || []}
+            onDismissDuplicateAlerts={handleDismissDuplicateAlerts}
           />
         ) : isOfficerActive ? (
           <ClassOfficerView

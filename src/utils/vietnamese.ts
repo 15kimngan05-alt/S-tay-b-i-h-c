@@ -614,7 +614,13 @@ function compareOrderChronological(a: Submission, b: Submission): [Submission, S
   }
   const tA = new Date(a.submittedAt).getTime() || 0;
   const tB = new Date(b.submittedAt).getTime() || 0;
-  return tA <= tB ? [a, b] : [b, a];
+  if (tA !== tB) return tA < tB ? [a, b] : [b, a];
+  return a.submissionId <= b.submissionId ? [a, b] : [b, a];
+}
+
+export function buildDuplicatePairId(subIdA: string, subIdB: string): string {
+  const [id1, id2] = [String(subIdA || '').trim(), String(subIdB || '').trim()].sort();
+  return `pair__${id1}__${id2}`;
 }
 
 export interface GlobalDuplicateAnalysisResult {
@@ -639,7 +645,12 @@ export const MEDIUM_TEXT_SIMILARITY_SCORE = 80;
 export function computeGlobalDuplicateAnalysis(
   allSubmissions: Submission[],
   allTasks: StudyTask[] = [],
+  dismissedAlertIds: string[] = [],
 ): GlobalDuplicateAnalysisResult {
+  const dismissedSet = new Set(
+    dismissedAlertIds.map((id) => String(id || '').trim()).filter(Boolean),
+  );
+  const dismissedMultiPairIds = new Set<string>();
   const similarityMap: Record<string, SimilarityMatch[]> = {};
   const duplicatePairs: DuplicatePair[] = [];
   const multiSubjectReuseGroups: MultiSubjectReuseGroup[] = [];
@@ -750,8 +761,23 @@ export function computeGlobalDuplicateAnalysis(
         ? '1 HS dùng chung 1 ảnh cho nhiều môn trong ngày'
         : '1 HS dùng chung 1 tệp cho nhiều môn trong ngày';
 
+      const studentKey = getStudentSlotKey(groupSubs[0]);
+      const sortedSubIds = [...groupSubs]
+        .map((s) => String(s.submissionId || '').trim())
+        .sort();
+      const groupId = `multi__${studentKey}__${date}__${sortedSubIds.join('__')}`;
+
+      if (dismissedSet.has(groupId)) {
+        for (let p = 0; p < sortedSubIds.length; p++) {
+          for (let q = p + 1; q < sortedSubIds.length; q++) {
+            dismissedMultiPairIds.add(buildDuplicatePairId(sortedSubIds[p], sortedSubIds[q]));
+          }
+        }
+        continue;
+      }
+
       multiSubjectReuseGroups.push({
-        groupId: `multi_${groupSubs[0].studentId}_${date}_${groupSubs.map((s) => s.submissionId).join('_')}`,
+        groupId,
         date,
         studentId: groupSubs[0].studentId,
         studentName: groupSubs[0].studentName,
@@ -772,10 +798,16 @@ export function computeGlobalDuplicateAnalysis(
       const rawA = activeSubs[i];
       const rawB = activeSubs[j];
       const [subA, subB] = compareOrderChronological(rawA, rawB);
+      const pairId = buildDuplicatePairId(subA.submissionId, subB.submissionId);
+      if (dismissedSet.has(pairId)) continue;
 
       const sameStudent = getStudentSlotKey(subA) === getStudentSlotKey(subB);
       const sameDate = subA.date === subB.date;
       const sameSubject = normalizeSubjectKey(subA.subject) === normalizeSubjectKey(subB.subject);
+
+      if (sameStudent && sameDate && !sameSubject && dismissedMultiPairIds.has(pairId)) {
+        continue;
+      }
 
       // Never compare identical slot
       if (sameStudent && sameDate && sameSubject) continue;
@@ -891,7 +923,7 @@ export function computeGlobalDuplicateAnalysis(
       });
 
       duplicatePairs.push({
-        pairId: `${subA.submissionId}__${subB.submissionId}`,
+        pairId,
         date: subB.date,
         subject: subB.subject,
         subA,

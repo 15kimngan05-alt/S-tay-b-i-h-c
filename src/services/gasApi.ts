@@ -106,6 +106,22 @@ function normalizeDeletedIds(raw: unknown): string[] {
   return out.slice(-500);
 }
 
+export function normalizeDismissedAlertIds(raw: unknown): string[] {
+  const parsed = safeParseJson<unknown>(raw, []);
+  if (!Array.isArray(parsed)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of parsed) {
+    const clean = String(item ?? '').trim();
+    if (!clean) continue;
+    if (!seen.has(clean)) {
+      seen.add(clean);
+      out.push(clean);
+    }
+  }
+  return out.slice(-2000);
+}
+
 export function sanitizeAttachmentItem(
   raw: unknown,
   preserveLocalKey = true,
@@ -900,6 +916,7 @@ export function loadLocalState(): AppDataState {
       const students =
         normalizedStudents.length > 0 ? normalizedStudents : createDefaultStudents();
       const deletedTaskIds = normalizeDeletedIds(parsed.deletedTaskIds);
+      const dismissedAlertIds = normalizeDismissedAlertIds(parsed.dismissedAlertIds);
       const rawTasks = Array.isArray(parsed.tasks)
         ? normalizeTasks(parsed.tasks, true)
         : createSampleTasks();
@@ -917,6 +934,7 @@ export function loadLocalState(): AppDataState {
         studentsUpdatedAt: parsed.studentsUpdatedAt || null,
         tasks,
         deletedTaskIds,
+        dismissedAlertIds,
         submissions: deduplicateSubmissions(submissions),
         classLogs: deduplicateClassLogs(classLogs),
         pendingQueue,
@@ -933,6 +951,7 @@ export function loadLocalState(): AppDataState {
     studentsUpdatedAt: null,
     tasks: createSampleTasks(getTodayIsoDate()),
     deletedTaskIds: [],
+    dismissedAlertIds: [],
     submissions: [],
     classLogs: [],
     pendingQueue: [],
@@ -943,10 +962,12 @@ export function loadLocalState(): AppDataState {
 export function saveLocalState(state: AppDataState): void {
   try {
     const deletedTaskIds = normalizeDeletedIds(state.deletedTaskIds || []);
+    const dismissedAlertIds = normalizeDismissedAlertIds(state.dismissedAlertIds || []);
     const sanitized: AppDataState = {
       ...state,
       students: normalizeStudentsList(state.students),
       deletedTaskIds,
+      dismissedAlertIds,
       tasks: deduplicateTasks(filterTasksByDeleted(state.tasks || [], deletedTaskIds)),
       submissions: deduplicateSubmissions(state.submissions || []),
       classLogs: deduplicateClassLogs(state.classLogs || []),
@@ -1849,12 +1870,81 @@ export async function reviewSubmissionWithSync(
   return { nextState, synced, error };
 }
 
+export async function dismissDuplicateAlertsWithSync(
+  currentState: AppDataState,
+  alertIds: string[],
+): Promise<{ nextState: AppDataState; synced: boolean; error?: string }> {
+  const cleanIds = normalizeDismissedAlertIds(alertIds);
+  if (cleanIds.length === 0) {
+    return { nextState: currentState, synced: true };
+  }
+
+  const dismissedAlertIds = normalizeDismissedAlertIds([
+    ...(currentState.dismissedAlertIds || []),
+    ...cleanIds,
+  ]);
+
+  let synced = false;
+  let error: string | undefined;
+  let pendingQueue = currentState.pendingQueue;
+
+  try {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      throw new Error('Thiết bị đang ngoại tuyến');
+    }
+    const resp = await postGas({
+      action: 'dismissDuplicateAlerts',
+      alertIds: cleanIds,
+    });
+    const remoteIds = normalizeDismissedAlertIds(resp.dismissedAlertIds);
+    if (remoteIds.length > 0) {
+      for (const id of remoteIds) {
+        if (!dismissedAlertIds.includes(id)) dismissedAlertIds.push(id);
+      }
+    }
+    synced = true;
+    // Also merge any earlier queued dismiss items into resolved state if none failed
+    pendingQueue = pendingQueue.filter((q) => q.action !== 'dismissDuplicateAlerts');
+  } catch (err) {
+    error = err instanceof Error ? err.message : 'Chưa đồng bộ được lên Google Sheets';
+    const existingPending = pendingQueue.find((q) => q.action === 'dismissDuplicateAlerts');
+    const mergedPayloadIds = normalizeDismissedAlertIds([
+      ...(existingPending && Array.isArray(existingPending.payload?.alertIds)
+        ? (existingPending.payload.alertIds as unknown[])
+        : []),
+      ...cleanIds,
+    ]);
+    pendingQueue = upsertPendingItem(pendingQueue, {
+      queueId: existingPending?.queueId || `q_dismiss_${Date.now()}`,
+      action: 'dismissDuplicateAlerts',
+      dedupeKey: 'dismissedAlertIds',
+      payload: {
+        action: 'dismissDuplicateAlerts',
+        alertIds: mergedPayloadIds,
+      },
+      createdAt: new Date().toISOString(),
+      attempts: (existingPending?.attempts || 0) + 1,
+      lastError: error,
+    });
+  }
+
+  const nextState: AppDataState = {
+    ...currentState,
+    dismissedAlertIds: normalizeDismissedAlertIds(dismissedAlertIds),
+    pendingQueue,
+    lastSyncedAt: synced ? new Date().toISOString() : currentState.lastSyncedAt,
+  };
+  saveLocalState(nextState);
+  return { nextState, synced, error };
+}
+
 export async function fetchByDateFromGas(
   date: string,
   subject?: string,
 ): Promise<{
   tasks: StudyTask[];
   deletedTaskIds: string[];
+  dismissedAlertIds: string[];
   submissions: Submission[];
   classLogs: ClassLessonLog[];
 } | null> {
@@ -1870,6 +1960,7 @@ export async function fetchByDateFromGas(
     return {
       tasks: normalizeTasks(payload.tasks),
       deletedTaskIds: normalizeDeletedIds(payload.deletedTaskIds),
+      dismissedAlertIds: normalizeDismissedAlertIds(payload.dismissedAlertIds),
       submissions: normalizeSubmissions(payload.submissions),
       classLogs: normalizeClassLogs(payload.classLogs),
     };
@@ -2089,8 +2180,18 @@ export async function syncWithGoogleAppsScript(
     const hasRemoteTasksArray = Array.isArray(payload.tasks);
     const remoteTasks = normalizeTasks(payload.tasks);
     const remoteDeletedTaskIds = normalizeDeletedIds(payload.deletedTaskIds);
+    const remoteDismissedAlertIds = normalizeDismissedAlertIds(payload.dismissedAlertIds);
     const remoteSubs = normalizeSubmissions(payload.submissions);
     const remoteClassLogs = normalizeClassLogs(payload.classLogs);
+
+    const pendingDismissedAlertIds = reconciledQueue
+      .filter((q) => q.action === 'dismissDuplicateAlerts')
+      .flatMap((q) => normalizeDismissedAlertIds(q.payload?.alertIds));
+    const combinedDismissedAlertIds = normalizeDismissedAlertIds([
+      ...(latest.dismissedAlertIds || []),
+      ...remoteDismissedAlertIds,
+      ...pendingDismissedAlertIds,
+    ]);
 
     // Reconcile deletedTaskIds: keep local + remote + queued deleteTask, excluding any task queued to be re-saved
     const pendingSavedTaskIdsLower = new Set(
@@ -2194,6 +2295,7 @@ export async function syncWithGoogleAppsScript(
       studentsUpdatedAt: finalStudentsUpdatedAt,
       tasks: mergedTasks,
       deletedTaskIds: combinedDeletedIds,
+      dismissedAlertIds: combinedDismissedAlertIds,
       submissions: mergedSubmissions,
       classLogs: mergedClassLogs,
       pendingQueue: reconciledQueue,

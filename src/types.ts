@@ -158,7 +158,8 @@ export type PendingActionType =
   | 'submitWork'
   | 'reviewSubmission'
   | 'saveClassLog'
-  | 'deleteClassLog';
+  | 'deleteClassLog'
+  | 'dismissDuplicateAlerts';
 
 export interface PendingSyncItem {
   queueId: string;
@@ -177,6 +178,7 @@ export interface AppDataState {
   studentsUpdatedAt?: string | null;
   tasks: StudyTask[];
   deletedTaskIds: string[];
+  dismissedAlertIds: string[];
   submissions: Submission[];
   classLogs: ClassLessonLog[];
   pendingQueue: PendingSyncItem[];
