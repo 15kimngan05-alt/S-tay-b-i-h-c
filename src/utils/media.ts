@@ -18,12 +18,89 @@ export function blobToDataUrl(blob: Blob): Promise<string> {
   });
 }
 
-export function stripDataUrlPrefix(dataUrl: string): { mimeType: string; base64: string } {
-  const match = dataUrl.match(/^data:([^;]+);base64,(.*)$/);
-  if (match) {
-    return { mimeType: match[1], base64: match[2] };
+const EXTENSION_MIME_MAP: Record<string, string> = {
+  doc: 'application/msword',
+  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  ppt: 'application/vnd.ms-powerpoint',
+  pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  pps: 'application/vnd.ms-powerpoint',
+  ppsx: 'application/vnd.openxmlformats-officedocument.presentationml.slideshow',
+  xls: 'application/vnd.ms-excel',
+  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  pdf: 'application/pdf',
+  csv: 'text/csv',
+  txt: 'text/plain',
+  rtf: 'application/rtf',
+  odt: 'application/vnd.oasis.opendocument.text',
+  ods: 'application/vnd.oasis.opendocument.spreadsheet',
+  odp: 'application/vnd.oasis.opendocument.presentation',
+  mp3: 'audio/mpeg',
+  m4a: 'audio/mp4',
+  wav: 'audio/wav',
+  ogg: 'audio/ogg',
+  aac: 'audio/aac',
+  flac: 'audio/flac',
+  wma: 'audio/x-ms-wma',
+  amr: 'audio/amr',
+  opus: 'audio/opus',
+  webm: 'audio/webm',
+  mp4: 'video/mp4',
+  mov: 'video/quicktime',
+  avi: 'video/x-msvideo',
+  mkv: 'video/x-matroska',
+  m4v: 'video/x-m4v',
+  '3gp': 'video/3gpp',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  png: 'image/png',
+  webp: 'image/webp',
+  gif: 'image/gif',
+  bmp: 'image/bmp',
+  heic: 'image/heic',
+  heif: 'image/heif',
+  zip: 'application/zip',
+  rar: 'application/vnd.rar',
+  '7z': 'application/x-7z-compressed',
+};
+
+export function inferMimeTypeFromFileName(fileName?: string, rawMimeType?: string): string {
+  const cleanRaw = String(rawMimeType || '')
+    .split(';')[0]
+    .trim()
+    .toLowerCase();
+  if (cleanRaw && cleanRaw !== 'application/octet-stream' && cleanRaw !== 'binary/octet-stream') {
+    return cleanRaw;
   }
-  return { mimeType: 'application/octet-stream', base64: dataUrl };
+  const match = String(fileName || '')
+    .trim()
+    .toLowerCase()
+    .match(/\.([a-z0-9]{1,6})$/);
+  if (match && EXTENSION_MIME_MAP[match[1]]) {
+    return EXTENSION_MIME_MAP[match[1]];
+  }
+  return cleanRaw || 'application/octet-stream';
+}
+
+export function stripDataUrlPrefix(dataUrl: string): { mimeType: string; base64: string } {
+  const raw = String(dataUrl || '').trim();
+  if (!raw.startsWith('data:')) {
+    return { mimeType: 'application/octet-stream', base64: raw.replace(/\s+/g, '') };
+  }
+  const marker = ';base64,';
+  const markerIdx = raw.indexOf(marker);
+  if (markerIdx !== -1) {
+    const header = raw.slice(5, markerIdx);
+    const mime = header.split(';')[0].trim() || 'application/octet-stream';
+    const base64 = raw.slice(markerIdx + marker.length).replace(/\s+/g, '');
+    return { mimeType: mime, base64 };
+  }
+  const commaIdx = raw.indexOf(',');
+  if (commaIdx !== -1) {
+    const header = raw.slice(5, commaIdx);
+    const mime = header.split(';')[0].trim() || 'application/octet-stream';
+    return { mimeType: mime, base64: raw.slice(commaIdx + 1).replace(/\s+/g, '') };
+  }
+  return { mimeType: 'application/octet-stream', base64: raw };
 }
 
 function fnv1aHex(str: string): string {
@@ -144,11 +221,12 @@ export async function prepareImageForUpload(file: File): Promise<EncodedMedia> {
 
       if (file.size <= 450 * 1024 && file.type.startsWith('image/')) {
         const { mimeType, base64 } = stripDataUrlPrefix(rawDataUrl);
+        const resolvedMime = inferMimeTypeFromFileName(file.name, file.type || mimeType);
         const mediaHash = await computeTextSha256(base64);
         resolve({
           fileBase64: base64,
           dataUrl: rawDataUrl,
-          mimeType,
+          mimeType: resolvedMime,
           fileName: file.name || `mindmap_${Date.now()}.jpg`,
           fileSize: originalSize,
           fileHash: originalHash,
@@ -175,11 +253,12 @@ export async function prepareImageForUpload(file: File): Promise<EncodedMedia> {
       const ctx = canvas.getContext('2d');
       if (!ctx) {
         const { mimeType, base64 } = stripDataUrlPrefix(rawDataUrl);
+        const resolvedMime = inferMimeTypeFromFileName(file.name, file.type || mimeType);
         const mediaHash = await computeTextSha256(base64);
         resolve({
           fileBase64: base64,
           dataUrl: rawDataUrl,
-          mimeType,
+          mimeType: resolvedMime,
           fileName: file.name || `mindmap_${Date.now()}.jpg`,
           fileSize: originalSize,
           fileHash: originalHash,
@@ -208,11 +287,12 @@ export async function prepareImageForUpload(file: File): Promise<EncodedMedia> {
     };
     img.onerror = async () => {
       const { mimeType, base64 } = stripDataUrlPrefix(rawDataUrl);
+      const resolvedMime = inferMimeTypeFromFileName(file.name, file.type || mimeType);
       const mediaHash = await computeTextSha256(base64);
       resolve({
         fileBase64: base64,
         dataUrl: rawDataUrl,
-        mimeType,
+        mimeType: resolvedMime,
         fileName: file.name || `mindmap_${Date.now()}.jpg`,
         fileSize: originalSize,
         fileHash: originalHash,
@@ -224,15 +304,17 @@ export async function prepareImageForUpload(file: File): Promise<EncodedMedia> {
 }
 
 export async function prepareFileForUpload(file: File | Blob, fallbackName: string): Promise<EncodedMedia> {
-  const dataUrl = await blobToDataUrl(file);
-  const { mimeType, base64 } = stripDataUrlPrefix(dataUrl);
+  const fileName = (file instanceof File && file.name ? file.name : fallbackName).trim();
+  const rawDataUrl = await blobToDataUrl(file);
+  const { mimeType: dataUrlMime, base64 } = stripDataUrlPrefix(rawDataUrl);
+  const resolvedMime = inferMimeTypeFromFileName(fileName, file.type || dataUrlMime);
+  const normalizedDataUrl = `data:${resolvedMime};base64,${base64}`;
   const fileHash = await computeBlobHash(file, base64);
   const mediaHash = await computeTextSha256(base64);
-  const fileName = file instanceof File && file.name ? file.name : fallbackName;
   return {
     fileBase64: base64,
-    dataUrl,
-    mimeType: file.type || mimeType,
+    dataUrl: normalizedDataUrl,
+    mimeType: resolvedMime,
     fileName,
     fileSize: file.size,
     fileHash,
@@ -254,7 +336,15 @@ export function formatBytes(bytes?: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
-export type AttachmentKind = 'image' | 'audio' | 'video' | 'pdf' | 'word' | 'excel' | 'other';
+export type AttachmentKind =
+  | 'image'
+  | 'audio'
+  | 'video'
+  | 'pdf'
+  | 'word'
+  | 'excel'
+  | 'powerpoint'
+  | 'other';
 
 export function detectAttachmentKind(mimeType?: string, fileName?: string): AttachmentKind {
   const mime = (mimeType || '').toLowerCase();
@@ -263,7 +353,7 @@ export function detectAttachmentKind(mimeType?: string, fileName?: string): Atta
   if (mime.startsWith('image/') || /\.(jpg|jpeg|png|webp|gif|bmp|heic|heif)$/i.test(name)) {
     return 'image';
   }
-  if (mime.startsWith('audio/') || /\.(mp3|m4a|wav|ogg|aac|flac)$/i.test(name)) {
+  if (mime.startsWith('audio/') || /\.(mp3|m4a|wav|ogg|aac|flac|wma|amr|opus)$/i.test(name)) {
     return 'audio';
   }
   if (mime.startsWith('video/') || /\.(mp4|mov|avi|mkv|m4v|3gp)$/i.test(name)) {
@@ -276,16 +366,26 @@ export function detectAttachmentKind(mimeType?: string, fileName?: string): Atta
     return 'pdf';
   }
   if (
+    mime.includes('presentationml') ||
+    mime.includes('ms-powerpoint') ||
+    mime.includes('opendocument.presentation') ||
+    /\.(ppt|pptx|pps|ppsx|odp)$/i.test(name)
+  ) {
+    return 'powerpoint';
+  }
+  if (
     mime.includes('wordprocessingml') ||
     mime.includes('msword') ||
-    /\.(doc|docx)$/i.test(name)
+    mime.includes('opendocument.text') ||
+    /\.(doc|docx|odt|rtf)$/i.test(name)
   ) {
     return 'word';
   }
   if (
     mime.includes('spreadsheetml') ||
     mime.includes('ms-excel') ||
-    /\.(xls|xlsx|csv)$/i.test(name)
+    mime.includes('opendocument.spreadsheet') ||
+    /\.(xls|xlsx|csv|ods)$/i.test(name)
   ) {
     return 'excel';
   }
@@ -304,6 +404,8 @@ export function getAttachmentTypeBadgeLabel(kind: AttachmentKind): string {
       return 'PDF';
     case 'word':
       return 'Word';
+    case 'powerpoint':
+      return 'PowerPoint';
     case 'excel':
       return 'Excel';
     default:
@@ -312,7 +414,8 @@ export function getAttachmentTypeBadgeLabel(kind: AttachmentKind): string {
 }
 
 export async function prepareAnyFileForUpload(file: File): Promise<EncodedMedia> {
-  const kind = detectAttachmentKind(file.type, file.name);
+  const resolvedMime = inferMimeTypeFromFileName(file.name, file.type);
+  const kind = detectAttachmentKind(resolvedMime, file.name);
   if (kind === 'image') {
     return prepareImageForUpload(file);
   }

@@ -386,7 +386,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
             <MultiFileDropzone
               items={attachments}
               onChange={(nextItems) => setAttachments(nextItems)}
-              title="Tài liệu đính kèm cho Hướng dẫn ngắn (Word, Excel, PDF, hình ảnh, âm thanh...)"
+              title="Tài liệu đính kèm cho Hướng dẫn ngắn (Word, PowerPoint, Excel, PDF, hình ảnh, âm thanh...)"
               subtitle="Học sinh có thể xem, nghe hoặc tải trực tiếp các tệp này khi làm bài (lưu riêng trên Drive)."
               compact
             />

@@ -33,6 +33,7 @@ import {
   SubmissionType,
 } from '../types';
 import {
+  detectAttachmentKind,
   EncodedMedia,
   prepareFileForUpload,
   prepareImageForUpload,
@@ -293,7 +294,9 @@ export const StudentView: React.FC<StudentViewProps> = ({
       }
     } else if (subType === 'file') {
       if (stagedAttachments.length === 0) {
-        setFormError('Em hãy chọn ít nhất 1 tệp bài làm (Word, Excel, PDF, hình ảnh, âm thanh...) trước khi nộp.');
+        setFormError(
+          'Em hãy chọn ít nhất 1 tệp bài làm (Word, PowerPoint, Excel, PDF, hình ảnh, âm thanh...) trước khi nộp.',
+        );
         return;
       }
     } else if (subType === 'image') {
@@ -301,7 +304,10 @@ export const StudentView: React.FC<StudentViewProps> = ({
         setFormError('Em hãy chọn hoặc chụp ảnh sơ đồ tư duy vẽ tay trước khi nộp.');
         return;
       }
-      if (!trimmedKeywords) {
+      const hasOnlyImages =
+        Boolean(imageMedia) ||
+        stagedAttachments.every((att) => detectAttachmentKind(att.mimeType, att.fileName) === 'image');
+      if (hasOnlyImages && !trimmedKeywords) {
         setFormError('Em hãy nhập ngắn gọn "Các ý / từ khóa chính" trong ảnh để giáo viên đối chiếu.');
         return;
       }
@@ -387,7 +393,7 @@ export const StudentView: React.FC<StudentViewProps> = ({
       setToastMsg(
         res.synced
           ? `Đã nộp bài môn ${activeSubmitTask.subject} (${stagedAttachments.length > 0 ? `${stagedAttachments.length} tệp` : 'đã lưu'}) lên Google Sheets / Drive.`
-          : `Đã lưu bài môn ${activeSubmitTask.subject} trên máy và sẽ tự động đồng bộ khi kết nối ổn định.`,
+          : `Đã lưu bài môn ${activeSubmitTask.subject} trên máy${res.error ? ` (${res.error})` : ''} và sẽ tự động đồng bộ khi kết nối ổn định.`,
       );
       window.setTimeout(() => setToastMsg(null), 6000);
     } finally {
@@ -740,7 +746,7 @@ export const StudentView: React.FC<StudentViewProps> = ({
                     </div>
                   ) : (
                     <p className="text-xs text-slate-500">
-                      Em có thể nộp nhiều tệp bài làm (Word, Excel, PDF, hình ảnh, âm thanh...) hoặc vẽ sơ đồ nhánh trực tiếp.
+                      Em có thể nộp nhiều tệp bài làm (Word, PowerPoint, Excel, PDF, hình ảnh, âm thanh...) hoặc vẽ sơ đồ nhánh trực tiếp.
                     </p>
                   )}
                 </div>
@@ -854,7 +860,7 @@ export const StudentView: React.FC<StudentViewProps> = ({
                   items={attachments}
                   onChange={(nextItems) => setAttachments(nextItems)}
                   title="Tải lên nhiều tệp bài làm hoàn thiện"
-                  subtitle="Hỗ trợ Word (.doc, .docx), Excel (.xls, .xlsx), PDF, hình ảnh, âm thanh... Có thể xóa hoặc thay thế từng tệp trước khi nộp."
+                  subtitle="Hỗ trợ Word (.doc, .docx), PowerPoint (.ppt, .pptx), Excel (.xls, .xlsx), PDF, âm thanh (.mp3, .m4a, .wav), hình ảnh... Có thể xóa hoặc thay thế từng tệp trước khi nộp."
                 />
               )}
 
@@ -1033,7 +1039,7 @@ export const StudentView: React.FC<StudentViewProps> = ({
                     items={attachments}
                     onChange={(nextItems) => setAttachments(nextItems)}
                     title="Tệp bài làm đính kèm thêm / đang lưu (tùy chọn)"
-                    subtitle="Có thể đính kèm thêm Word, Excel, PDF, hình ảnh hoặc xóa/thay thế tệp đã chọn."
+                    subtitle="Có thể đính kèm thêm Word, PowerPoint, Excel, PDF, âm thanh, hình ảnh hoặc xóa/thay thế tệp đã chọn."
                     compact
                   />
                 </div>

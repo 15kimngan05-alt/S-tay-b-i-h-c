@@ -123,8 +123,8 @@ function doPost(e) {
       var upCategory = String(body.category || 'submission').trim();
       var upOwner = String(body.ownerTag || body.studentId || body.recordedBy || '').trim();
       var upFileName = String(body.fileName || ('file_' + Date.now())).trim();
-      var upMimeType = String(body.mimeType || 'application/octet-stream').trim();
-      var upBase64 = String(body.fileBase64 || '');
+      var upMimeType = resolveMimeTypeFromName_(upFileName, body.mimeType);
+      var upBase64 = stripBase64DataPrefix_(body.fileBase64);
       if (!upBase64) {
         return jsonResponse_({ ok: false, error: 'Thiếu dữ liệu tệp fileBase64 để tải lên Drive.' });
       }
@@ -721,6 +721,74 @@ function getOrCreateSubFolder_(parent, name) {
   return parent.createFolder(name);
 }
 
+var GS_EXT_MIME_MAP_ = {
+  doc: 'application/msword',
+  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  ppt: 'application/vnd.ms-powerpoint',
+  pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  pps: 'application/vnd.ms-powerpoint',
+  ppsx: 'application/vnd.openxmlformats-officedocument.presentationml.slideshow',
+  xls: 'application/vnd.ms-excel',
+  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  pdf: 'application/pdf',
+  csv: 'text/csv',
+  txt: 'text/plain',
+  rtf: 'application/rtf',
+  odt: 'application/vnd.oasis.opendocument.text',
+  ods: 'application/vnd.oasis.opendocument.spreadsheet',
+  odp: 'application/vnd.oasis.opendocument.presentation',
+  mp3: 'audio/mpeg',
+  m4a: 'audio/mp4',
+  wav: 'audio/wav',
+  ogg: 'audio/ogg',
+  aac: 'audio/aac',
+  flac: 'audio/flac',
+  wma: 'audio/x-ms-wma',
+  amr: 'audio/amr',
+  opus: 'audio/opus',
+  webm: 'audio/webm',
+  mp4: 'video/mp4',
+  mov: 'video/quicktime',
+  avi: 'video/x-msvideo',
+  mkv: 'video/x-matroska',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  png: 'image/png',
+  webp: 'image/webp',
+  gif: 'image/gif',
+  heic: 'image/heic',
+  zip: 'application/zip',
+  rar: 'application/vnd.rar',
+  '7z': 'application/x-7z-compressed'
+};
+
+function resolveMimeTypeFromName_(fileName, rawMime) {
+  var clean = String(rawMime || '').split(';')[0].trim().toLowerCase();
+  if (clean && clean !== 'application/octet-stream' && clean !== 'binary/octet-stream') {
+    return clean;
+  }
+  var m = String(fileName || '').trim().toLowerCase().match(/\.([a-z0-9]{1,6})$/);
+  if (m && GS_EXT_MIME_MAP_.hasOwnProperty(m[1])) {
+    return GS_EXT_MIME_MAP_[m[1]];
+  }
+  return clean || 'application/octet-stream';
+}
+
+function stripBase64DataPrefix_(rawBase64) {
+  var s = String(rawBase64 || '').trim();
+  if (!s) return '';
+  if (s.indexOf('data:') === 0) {
+    var bIdx = s.indexOf(';base64,');
+    if (bIdx !== -1) {
+      s = s.slice(bIdx + 8);
+    } else {
+      var cIdx = s.indexOf(',');
+      if (cIdx !== -1) s = s.slice(cIdx + 1);
+    }
+  }
+  return s.replace(/\s+/g, '');
+}
+
 function saveGuideMediaToDrive_(dateStr, subject, prefixTag, fileName, mimeType, fileBase64) {
   var rootIt = DriveApp.getFoldersByName(DRIVE_ROOT_FOLDER_NAME);
   var root = rootIt.hasNext() ? rootIt.next() : DriveApp.createFolder(DRIVE_ROOT_FOLDER_NAME);
@@ -728,9 +796,11 @@ function saveGuideMediaToDrive_(dateStr, subject, prefixTag, fileName, mimeType,
   var dateFolder = getOrCreateSubFolder_(guideFolder, dateStr || 'Khac');
   var subjectFolder = getOrCreateSubFolder_(dateFolder, subject || 'Chung');
 
-  var decoded = Utilities.base64Decode(fileBase64);
+  var cleanBase64 = stripBase64DataPrefix_(fileBase64);
+  var decoded = Utilities.base64Decode(cleanBase64);
   var safeName = (prefixTag ? prefixTag + '_' : '') + (fileName || ('tailieu_' + Date.now()));
-  var blob = Utilities.newBlob(decoded, mimeType || 'application/octet-stream', safeName);
+  var resolvedMime = resolveMimeTypeFromName_(fileName, mimeType);
+  var blob = Utilities.newBlob(decoded, resolvedMime, safeName);
   var file = subjectFolder.createFile(blob);
   file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
   return 'https://drive.google.com/file/d/' + file.getId() + '/view';
@@ -742,9 +812,11 @@ function saveMediaToDrive_(dateStr, subject, studentId, fileName, mimeType, file
   var dateFolder = getOrCreateSubFolder_(root, dateStr || 'Khac');
   var subjectFolder = getOrCreateSubFolder_(dateFolder, subject || 'Chung');
 
-  var decoded = Utilities.base64Decode(fileBase64);
+  var cleanBase64 = stripBase64DataPrefix_(fileBase64);
+  var decoded = Utilities.base64Decode(cleanBase64);
   var safeName = (studentId ? studentId + '_' : '') + (fileName || ('file_' + Date.now()));
-  var blob = Utilities.newBlob(decoded, mimeType || 'application/octet-stream', safeName);
+  var resolvedMime = resolveMimeTypeFromName_(fileName, mimeType);
+  var blob = Utilities.newBlob(decoded, resolvedMime, safeName);
   var file = subjectFolder.createFile(blob);
   file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
   return 'https://drive.google.com/file/d/' + file.getId() + '/view';
@@ -891,12 +963,16 @@ function normalizeMindmapStringFromCandidates_(candidates) {
 
 function isDocumentAttachment_(mime, fname) {
   return (
-    /\.(doc|docx|xls|xlsx|pdf|csv|txt|ppt|pptx)$/i.test(fname) ||
+    /\.(doc|docx|xls|xlsx|ppt|pptx|pps|ppsx|pdf|csv|txt|rtf|odt|ods|odp|zip|rar|7z)$/i.test(fname) ||
     mime.indexOf('wordprocessingml') !== -1 ||
     mime.indexOf('msword') !== -1 ||
+    mime.indexOf('presentationml') !== -1 ||
+    mime.indexOf('ms-powerpoint') !== -1 ||
     mime.indexOf('spreadsheetml') !== -1 ||
     mime.indexOf('ms-excel') !== -1 ||
-    mime.indexOf('pdf') !== -1
+    mime.indexOf('opendocument') !== -1 ||
+    mime.indexOf('pdf') !== -1 ||
+    mime.indexOf('text/') === 0
   );
 }
 

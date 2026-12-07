@@ -19,8 +19,10 @@ import {
 import {
   EncodedMedia,
   getLocalMediaBlob,
+  inferMimeTypeFromFileName,
   removeLocalMediaBlob,
   saveLocalMediaBlob,
+  stripDataUrlPrefix,
 } from '../utils/media';
 import {
   parseMindmapJsonToBranches,
@@ -506,12 +508,18 @@ function pickSubmissionField(
 
 function isDocumentAttachmentRef(mime: string, fname: string): boolean {
   return (
-    /\.(doc|docx|xls|xlsx|pdf|csv|txt|ppt|pptx)$/i.test(fname) ||
+    /\.(doc|docx|xls|xlsx|ppt|pptx|pps|ppsx|pdf|csv|txt|rtf|odt|ods|odp|zip|rar|7z)$/i.test(
+      fname,
+    ) ||
     mime.includes('wordprocessingml') ||
     mime.includes('msword') ||
+    mime.includes('presentationml') ||
+    mime.includes('ms-powerpoint') ||
     mime.includes('spreadsheetml') ||
     mime.includes('ms-excel') ||
-    mime.includes('pdf')
+    mime.includes('opendocument') ||
+    mime.includes('pdf') ||
+    mime.startsWith('text/')
   );
 }
 
@@ -838,9 +846,13 @@ function normalizeClassLogs(raw: unknown, preserveLocalStatus = false): ClassLes
     .filter((x): x is ClassLessonLog => x !== null);
 }
 
-async function fetchGasJson(url: string, init?: RequestInit): Promise<Record<string, unknown>> {
+async function fetchGasJson(
+  url: string,
+  init?: RequestInit,
+  timeoutMs = 25000,
+): Promise<Record<string, unknown>> {
   const controller = new AbortController();
-  const timeoutId = window.setTimeout(() => controller.abort(), 25000);
+  const timeoutId = window.setTimeout(() => controller.abort(), timeoutMs);
   try {
     const res = await fetch(url, {
       ...init,
@@ -890,13 +902,18 @@ async function fetchGasJson(url: string, init?: RequestInit): Promise<Record<str
 
 async function postGas(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
   // Use text/plain to avoid CORS preflight OPTIONS failure on Google Apps Script Web Apps
-  return fetchGasJson(GAS_WEB_APP_URL, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'text/plain;charset=utf-8',
+  const timeoutMs = payload.action === 'uploadAttachment' ? 60000 : 35000;
+  return fetchGasJson(
+    GAS_WEB_APP_URL,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'text/plain;charset=utf-8',
+      },
+      body: JSON.stringify(payload),
     },
-    body: JSON.stringify(payload),
-  });
+    timeoutMs,
+  );
 }
 
 export function filterTasksByDeleted(tasks: StudyTask[], deletedTaskIds: string[]): StudyTask[] {
@@ -1266,6 +1283,20 @@ async function hydrateAndUploadPendingAttachments(
       continue;
     }
 
+    const fileName = media.fileName || att.fileName || `tep_${Date.now()}`;
+    const stripped = stripDataUrlPrefix(media.fileBase64);
+    const cleanBase64 = stripped.base64;
+    if (!cleanBase64) {
+      nextList.push(att);
+      allUploaded = false;
+      lastError = `Dữ liệu tệp "${fileName}" bị trống hoặc không hợp lệ.`;
+      continue;
+    }
+    const resolvedMime = inferMimeTypeFromFileName(
+      fileName,
+      media.mimeType || att.mimeType || stripped.mimeType,
+    );
+
     try {
       const resp = await postGas({
         action: 'uploadAttachment',
@@ -1274,10 +1305,10 @@ async function hydrateAndUploadPendingAttachments(
         date: context.date,
         subject: context.subject,
         ownerTag: context.ownerTag || '',
-        fileName: media.fileName || att.fileName,
-        mimeType: media.mimeType || att.mimeType,
+        fileName,
+        mimeType: resolvedMime,
         fileSize: media.fileSize || att.fileSize,
-        fileBase64: media.fileBase64,
+        fileBase64: cleanBase64,
       });
       const dataObj = (resp.data && typeof resp.data === 'object' ? resp.data : resp) as Record<
         string,
@@ -1289,6 +1320,8 @@ async function hydrateAndUploadPendingAttachments(
       }
       nextList.push({
         ...att,
+        fileName,
+        mimeType: resolvedMime,
         url: uploadedUrl,
       });
     } catch (err) {

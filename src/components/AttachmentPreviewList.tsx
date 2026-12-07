@@ -10,6 +10,7 @@ import {
   Image as ImageIcon,
   Maximize2,
   Paperclip,
+  Presentation,
   X,
 } from 'lucide-react';
 import { AttachmentFile, Submission } from '../types';
@@ -107,6 +108,8 @@ const SingleAttachmentCard: React.FC<SingleAttachmentCardProps> = ({
         return <FileVideo className="h-4 w-4 text-violet-600 shrink-0" />;
       case 'excel':
         return <FileSpreadsheet className="h-4 w-4 text-emerald-700 shrink-0" />;
+      case 'powerpoint':
+        return <Presentation className="h-4 w-4 text-orange-600 shrink-0" />;
       case 'word':
         return <FileText className="h-4 w-4 text-blue-700 shrink-0" />;
       case 'pdf':
@@ -119,15 +122,22 @@ const SingleAttachmentCard: React.FC<SingleAttachmentCardProps> = ({
   const badgeTone =
     kind === 'word'
       ? 'bg-blue-50 text-blue-800 border-blue-200'
-      : kind === 'excel'
-        ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
-        : kind === 'pdf'
-          ? 'bg-rose-50 text-rose-800 border-rose-200'
-          : kind === 'audio'
-            ? 'bg-teal-50 text-teal-800 border-teal-200'
-            : kind === 'image'
-              ? 'bg-indigo-50 text-indigo-800 border-indigo-200'
-              : 'bg-slate-100 text-slate-700 border-slate-200';
+      : kind === 'powerpoint'
+        ? 'bg-orange-50 text-orange-800 border-orange-200'
+        : kind === 'excel'
+          ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+          : kind === 'pdf'
+            ? 'bg-rose-50 text-rose-800 border-rose-200'
+            : kind === 'audio'
+              ? 'bg-teal-50 text-teal-800 border-teal-200'
+              : kind === 'image'
+                ? 'bg-indigo-50 text-indigo-800 border-indigo-200'
+                : 'bg-slate-100 text-slate-700 border-slate-200';
+
+  const canQuickPreviewDoc =
+    (kind === 'pdf' && Boolean(localDataUrl || driveIframe)) ||
+    ((kind === 'word' || kind === 'excel' || kind === 'powerpoint' || kind === 'other') &&
+      Boolean(driveIframe));
 
   return (
     <>
@@ -148,14 +158,14 @@ const SingleAttachmentCard: React.FC<SingleAttachmentCardProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-            {kind === 'pdf' && (localDataUrl || driveIframe) && (
+            {canQuickPreviewDoc && (
               <button
                 type="button"
                 onClick={() => setPdfPreviewOpen((v) => !v)}
                 className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-100"
               >
                 <Eye className="h-3 w-3" />
-                {pdfPreviewOpen ? 'Ẩn xem nhanh' : 'Xem PDF'}
+                {pdfPreviewOpen ? 'Ẩn xem nhanh' : kind === 'pdf' ? 'Xem PDF' : 'Xem nhanh'}
               </button>
             )}
             {kind === 'image' && imgSrc && !imgFailed && (
@@ -256,15 +266,17 @@ const SingleAttachmentCard: React.FC<SingleAttachmentCardProps> = ({
           </div>
         )}
 
-        {(kind === 'word' || kind === 'excel' || kind === 'other') && driveIframe && pdfPreviewOpen && (
-          <div className="border-t border-slate-100 bg-slate-100 p-2">
-            <iframe
-              src={driveIframe}
-              title={`Xem trước ${attachment.fileName}`}
-              className="h-72 w-full rounded-lg border border-slate-200 bg-white"
-            />
-          </div>
-        )}
+        {(kind === 'word' || kind === 'excel' || kind === 'powerpoint' || kind === 'other') &&
+          driveIframe &&
+          pdfPreviewOpen && (
+            <div className="border-t border-slate-100 bg-slate-100 p-2">
+              <iframe
+                src={driveIframe}
+                title={`Xem trước ${attachment.fileName}`}
+                className="h-72 w-full rounded-lg border border-slate-200 bg-white"
+              />
+            </div>
+          )}
       </div>
 
       {zoomOpen && imgSrc && (

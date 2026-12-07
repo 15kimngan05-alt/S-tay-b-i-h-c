@@ -3,9 +3,11 @@ import {
   FileAudio,
   FileSpreadsheet,
   FileText,
+  FileVideo,
   Image as ImageIcon,
   Paperclip,
   Plus,
+  Presentation,
   RefreshCw,
   Trash2,
   Upload,
@@ -36,15 +38,12 @@ interface MultiFileDropzoneProps {
   compact?: boolean;
 }
 
-const DEFAULT_ACCEPT =
-  '.doc,.docx,.xls,.xlsx,.pdf,.csv,image/*,audio/*,video/*,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/pdf';
-
 export const MultiFileDropzone: React.FC<MultiFileDropzoneProps> = ({
   items,
   onChange,
-  title = 'Đính kèm nhiều tệp (Word, Excel, PDF, hình ảnh, âm thanh...)',
-  subtitle = 'Chọn nhiều tệp cùng lúc, có thể xóa hoặc thay thế từng tệp trước khi lưu.',
-  accept = DEFAULT_ACCEPT,
+  title = 'Đính kèm nhiều tệp (Word, PowerPoint, Excel, PDF, hình ảnh, âm thanh...)',
+  subtitle = 'Chọn nhiều tệp cùng lúc (.doc, .docx, .ppt, .pptx, .xls, .xlsx, .pdf, âm thanh, ảnh...), có thể xóa hoặc thay thế từng tệp trước khi lưu.',
+  accept,
   maxFiles = 10,
   maxFileSizeMb = 20,
   compact = false,
@@ -137,8 +136,12 @@ export const MultiFileDropzone: React.FC<MultiFileDropzoneProps> = ({
         return <ImageIcon className="h-4 w-4 text-indigo-600 shrink-0" />;
       case 'audio':
         return <FileAudio className="h-4 w-4 text-teal-600 shrink-0" />;
+      case 'video':
+        return <FileVideo className="h-4 w-4 text-violet-600 shrink-0" />;
       case 'excel':
         return <FileSpreadsheet className="h-4 w-4 text-emerald-700 shrink-0" />;
+      case 'powerpoint':
+        return <Presentation className="h-4 w-4 text-orange-600 shrink-0" />;
       case 'word':
         return <FileText className="h-4 w-4 text-blue-700 shrink-0" />;
       case 'pdf':
@@ -166,7 +169,7 @@ export const MultiFileDropzone: React.FC<MultiFileDropzoneProps> = ({
             <input
               type="file"
               multiple
-              accept={accept}
+              accept={accept || undefined}
               disabled={busy}
               onChange={(e) => {
                 encodeSelectedFiles(e.target.files, null);
@@ -182,7 +185,7 @@ export const MultiFileDropzone: React.FC<MultiFileDropzoneProps> = ({
       <input
         ref={replaceInputRef}
         type="file"
-        accept={accept}
+        accept={accept || undefined}
         className="sr-only"
         onChange={(e) => {
           const targetId = replaceTargetIdRef.current;

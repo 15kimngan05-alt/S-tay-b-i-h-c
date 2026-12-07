@@ -448,7 +448,7 @@ export const ClassOfficerView: React.FC<ClassOfficerViewProps> = ({
               items={attachments}
               onChange={(nextItems) => setAttachments(nextItems)}
               title="Tệp / tài liệu ghi chú tiến độ (tùy chọn)"
-              subtitle="Đính kèm ảnh bảng, PDF, Word, Excel hoặc ghi âm hướng dẫn trên lớp để học sinh xem trực tiếp."
+              subtitle="Đính kèm ảnh bảng, Word, PowerPoint (.ppt, .pptx), Excel, PDF hoặc tệp âm thanh hướng dẫn trên lớp để học sinh xem trực tiếp."
               compact
             />
 

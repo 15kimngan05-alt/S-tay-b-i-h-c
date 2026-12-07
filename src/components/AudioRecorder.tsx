@@ -138,25 +138,35 @@ export const AudioRecorder: React.FC<AudioRecorderProps> = ({
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     setErrorMsg(null);
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
     if (file.size > 20 * 1024 * 1024) {
       setErrorMsg('Tệp âm thanh vượt quá 20MB. Hãy chọn đoạn ghi âm ngắn gọn (tối đa 3 phút).');
       return;
     }
-    const encoded = await prepareFileForUpload(file, file.name);
-    // Probe duration cleanly using temporary audio element
-    const probe = new Audio(encoded.dataUrl);
-    probe.onloadedmetadata = () => {
-      const d = Number.isFinite(probe.duration) ? Math.round(probe.duration) : 0;
-      if (d > maxDurationSec + 10) {
-        setErrorMsg(`Đoạn âm thanh dài ${formatDuration(d)}, vượt mức tối đa 03:00. Vui lòng chọn tệp ngắn hơn.`);
-        return;
-      }
-      onChange(encoded, d);
-    };
-    probe.onerror = () => {
+    try {
+      const encoded = await prepareFileForUpload(file, file.name);
       onChange(encoded, 0);
-    };
+      // Probe duration cleanly using temporary audio element without blocking upload
+      const probe = new Audio();
+      probe.preload = 'metadata';
+      probe.onloadedmetadata = () => {
+        const d = Number.isFinite(probe.duration) ? Math.round(probe.duration) : 0;
+        if (d > maxDurationSec + 10) {
+          setErrorMsg(
+            `Đoạn âm thanh dài ${formatDuration(d)}, vượt mức tối đa 03:00. Vui lòng chọn tệp ngắn hơn.`,
+          );
+          onChange(null, 0);
+          return;
+        }
+        if (d > 0) {
+          onChange(encoded, d);
+        }
+      };
+      probe.src = encoded.dataUrl;
+    } catch {
+      setErrorMsg('Không đọc được tệp âm thanh đã chọn.');
+    }
   };
 
   return (
@@ -166,7 +176,7 @@ export const AudioRecorder: React.FC<AudioRecorderProps> = ({
           <div>
             <p className="text-sm font-semibold text-slate-900">Ghi âm hoặc tải tệp âm thanh</p>
             <p className="text-xs text-slate-500">
-              Hỗ trợ MP3, M4A, WAV, OGG, WEBM · Thời lượng tối đa {formatDuration(maxDurationSec)}
+              Hỗ trợ MP3, M4A, WAV, OGG, AAC, WMA, WEBM · Thời lượng tối đa {formatDuration(maxDurationSec)}
             </p>
           </div>
 
@@ -196,7 +206,7 @@ export const AudioRecorder: React.FC<AudioRecorderProps> = ({
               Chọn tệp âm thanh
               <input
                 type="file"
-                accept="audio/*,.mp3,.m4a,.wav,.ogg,.webm"
+                accept="audio/*,.mp3,.m4a,.wav,.ogg,.aac,.flac,.wma,.amr,.opus,.webm"
                 onChange={handleFileUpload}
                 className="sr-only"
               />
